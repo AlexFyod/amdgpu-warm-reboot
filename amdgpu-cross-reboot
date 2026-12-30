@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Linux source-side reset selection. Never write to a PCI device or EFI variable.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SYS=/sys
+RUN=/run
+
+usage() {
+    cat <<'HELP'
+Usage: amdgpu-cross-reboot --arm efi|pci
+       amdgpu-cross-reboot --reboot efi|pci
+       amdgpu-cross-reboot --wake-after MINUTES
+
+  --arm         Select a cold platform reset for this boot. Do not reboot.
+  --reboot      Select the reset method and request an orderly reboot now.
+  --wake-after  Set an RTC alarm 2-1440 minutes from now and power off now.
+                Automatic power-on requires firmware support for RTC wake from S5.
+HELP
+}
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in
+    --help|-h) usage; exit 0 ;;
+    --arm|--reboot) [[ $# == 2 && ( $2 == efi || $2 == pci ) ]] || { usage >&2; exit 2; } ;;
+    --wake-after)
+        [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,3}$ ]] && (( $2 >= 2 && $2 <= 1440 )) ||
+            fail "Specify a whole number of minutes from 2 to 1440."
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+(( EUID == 0 )) || fail "Run as root."
+[[ $(uname -s) == Linux ]] || fail "This command requires Linux."
+
+# Leave GPU preparation to the installed stop hook. Stopping it here would
+# force a performance policy even if a desktop inhibitor refused the restart.
+if [[ $1 != --arm ]]; then
+    if [[ -d $RUN/systemd/system ]]; then
+        systemctl is-active --quiet amdgpu-pre-reboot.service ||
+            fail "The amdgpu-pre-reboot service is not active."
+        init=systemd
+    elif [[ -d $RUN/openrc ]]; then
+        rc-service amdgpu-pre-reboot status >/dev/null ||
+            fail "The amdgpu-pre-reboot service is not started."
+        init=openrc
+    else
+        fail "Expected a running systemd or OpenRC installation."
+    fi
+fi
+
+reset=$SYS/kernel/reboot
+rtc=$SYS/class/rtc/rtc0
+restore_mode=
+restore_type=
+alarm=
+
+# Undo only writes we made, and only while they are still ours.
+rollback() {
+    if [[ -n $alarm && $(cat "$rtc/wakealarm") == "$alarm" ]]; then
+        echo 0 > "$rtc/wakealarm" || echo "Could not cancel RTC alarm." >&2
+    fi
+    if [[ -n $restore_type && $(<"$reset/type") == "$method" ]]; then
+        echo "$restore_type" > "$reset/type" || echo "Could not restore reboot type." >&2
+    fi
+    if [[ -n $restore_mode && $(<"$reset/mode") == cold ]]; then
+        echo "$restore_mode" > "$reset/mode" || echo "Could not restore reboot mode." >&2
+    fi
+}
+trap rollback EXIT
+trap 'exit 1' HUP INT TERM
+
+if [[ $1 == --wake-after ]]; then
+    [[ -r $rtc/since_epoch && -r $rtc/wakealarm && -w $rtc/wakealarm ]] ||
+        fail "rtc0 does not expose a writable wake alarm."
+    if [[ -e $rtc/device/power/wakeup && $(<"$rtc/device/power/wakeup") != enabled ]]; then
+        fail "Wakeup is disabled for rtc0."
+    fi
+    existing=$(cat "$rtc/wakealarm") || fail "Cannot read the RTC wake alarm."
+    [[ -z $existing ]] || fail "Refusing to overwrite an existing RTC alarm."
+    # Use the RTC's own clock, which may be set to local time for Windows.
+    now=$(<"$rtc/since_epoch")
+    [[ $now =~ ^[0-9]{1,12}$ ]] || fail "Invalid RTC time."
+    target=$((10#$now + $2 * 60))
+    # The kernel also rejects setting an alarm over one that is already armed.
+    echo "$target" > "$rtc/wakealarm" || fail "Could not program RTC alarm."
+    alarm=$target
+    [[ $(cat "$rtc/wakealarm") == "$alarm" ]] || fail "RTC alarm verification failed."
+    echo "Powering off. RTC wake requested in $2 minutes. If S5 wake is unsupported, use the power button."
+    action=poweroff
+else
+    method=$2
+    case $(uname -m) in
+        x86_64|i?86) ;;
+        *) fail "Reset method selection requires x86 Linux." ;;
+    esac
+    if [[ $method == efi ]]; then
+        [[ -e $SYS/firmware/efi/runtime ]] || fail "EFI runtime services are unavailable."
+        cmdline=$(</proc/cmdline)
+        [[ ! $cmdline =~ (^|[[:space:]])(noefi|efi=([^[:space:]]*,)?noruntime(,[^[:space:]]*)?)([[:space:]]|$) ]] ||
+            fail "EFI runtime services are disabled on the kernel command line."
+    fi
+    [[ -r $reset/mode && -w $reset/mode && -r $reset/type && -w $reset/type ]] ||
+        fail "The kernel does not expose writable reboot mode and type controls."
+    old_mode=$(<"$reset/mode")
+    old_type=$(<"$reset/type")
+    [[ $old_mode =~ ^(cold|warm|hard|soft|gpio)$ && $old_type =~ ^(acpi|efi|pci|kbd|bios|triple)$ ]] ||
+        fail "Unrecognized reboot settings, refusing to change them."
+
+    # Cold alone often leaves x86 on its default ACPI reset path.
+    if [[ $old_mode != cold ]]; then
+        restore_mode=$old_mode
+        echo cold > "$reset/mode" || fail "Cannot select cold reboot mode."
+    fi
+    if [[ $old_type != "$method" ]]; then
+        restore_type=$old_type
+        echo "$method" > "$reset/type" || fail "Cannot select $method reboot type."
+    fi
+    [[ $(<"$reset/mode") == cold && $(<"$reset/type") == "$method" ]] ||
+        fail "The kernel did not accept the requested reset settings."
+    echo "Platform reboot method: $old_type/$old_mode -> $method/cold"
+    action=reboot
+fi
+
+if [[ $1 != --arm ]]; then
+    if [[ $init == systemd ]]; then
+        # A soft reboot or kexec would skip the requested platform reset.
+        SYSTEMCTL_SKIP_AUTO_KEXEC=1 SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1 systemctl "$action"
+    else
+        "$action"
+    fi
+fi
+trap - EXIT HUP INT TERM

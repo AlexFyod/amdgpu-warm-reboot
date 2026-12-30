@@ -3,10 +3,10 @@ set -eu
 
 # Install the AMDGPU warm-reboot workaround for FreeBSD.
 
-# Print the optional PCI override and boot-time mode.
+# Print the optional PCI override and startup and shutdown modes.
 usage()
 {
-	printf 'Usage: %s [--pci pciD:B:S:F] [--at-boot]\n' "$0"
+	printf 'Usage: %s [--pci pciD:B:S:F] [--at-boot] [--cross-os | --no-cross-os]\n' "$0"
 }
 
 # Report an installer error and return a failure status to the caller.
@@ -19,6 +19,7 @@ fail()
 # Read options, then confirm the installer is running as root on FreeBSD.
 requested_pci=
 at_boot=no
+cross_os=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--pci)
@@ -27,6 +28,10 @@ while [ "$#" -gt 0 ]; do
 			shift
 			;;
 		--at-boot) at_boot=yes ;;
+		--cross-os|--no-cross-os)
+			[ -z "$cross_os" ] || fail "Specify only one cross-OS option."
+			if [ "$1" = --cross-os ]; then cross_os=YES; else cross_os=NO; fi
+			;;
 		-h|--help) usage; exit 0 ;;
 		*) usage >&2; exit 2 ;;
 	esac
@@ -63,7 +68,7 @@ gpus=$(printf '%s\n' "$inventory" | /usr/bin/awk '
 
 # Stage and verify the rc.d hook before installing it or changing rc.conf.
 staged=$(/usr/bin/mktemp -d)
-trap '/bin/rm -f "$staged/amdgpu_high_power"; /bin/rmdir "$staged"' EXIT
+trap '/bin/rm -rf "$staged"' EXIT
 trap 'exit 1' HUP INT TERM
 hook=$staged/amdgpu_high_power
 /bin/cat > "$hook" <<'RC_SERVICE'
@@ -78,7 +83,7 @@ hook=$staged/amdgpu_high_power
 . /etc/rc.subr
 
 name=amdgpu_high_power
-desc="Request high AMDGPU performance before shutdown"
+desc="Prepare the selected AMDGPU before shutdown"
 rcvar=amdgpu_high_power_enable
 start_cmd=amdgpu_high_power_start
 stop_cmd=amdgpu_high_power_stop
@@ -146,22 +151,40 @@ amdgpu_high_power_check()
 	printf '%s (%s) reports %s\n' "$amdgpu_high_power_pci" "$oid" "$level"
 }
 
-# Request high, read it back, and log the driver response.
+# Verify the driver response again after the shutdown settling delay.
+amdgpu_high_power_request()
+{
+	local level
+
+	/sbin/sysctl "$1=$2" >/dev/null || return 1
+	level=$(/sbin/sysctl -n "$1") || return 1
+	[ "$level" = "$2" ] || return 1
+	if [ "$amdgpu_high_power_invocation" = faststop ]; then
+		/bin/sleep 1 || return 1
+		level=$(/sbin/sysctl -n "$1") || return 1
+		[ "$level" = "$2" ] || return 1
+	fi
+}
+
+# Keep boot and manual preparation at high even in cross-OS mode.
 amdgpu_high_power_prepare()
 {
 	local oid level message
 
 	oid=$(amdgpu_high_power_find_oid) || return 1
-	if ! /sbin/sysctl "$oid=high" >/dev/null; then
-		warn "Failed to request high for $amdgpu_high_power_pci ($oid)."
+	level=high
+	if [ "$amdgpu_high_power_invocation" = faststop ] && checkyesno amdgpu_high_power_cross_os; then
+		if amdgpu_high_power_request "$oid" profile_peak; then
+			level=profile_peak
+		else
+			warn "Could not hold profile_peak on $oid, falling back to high."
+		fi
+	fi
+	if [ "$level" = high ] && ! amdgpu_high_power_request "$oid" high; then
+		warn "Failed to set and verify high on $oid."
 		return 1
 	fi
-	level=$(/sbin/sysctl -n "$oid") || return 1
-	if [ "$level" != high ]; then
-		warn "$oid reported '$level' after requesting high."
-		return 1
-	fi
-	message="$amdgpu_high_power_pci ($oid) reports high"
+	message="$amdgpu_high_power_pci ($oid) reports $level"
 	printf '%s\n' "$message"
 	/usr/bin/logger -p daemon.notice -t "$name" "$message" || :
 }
@@ -174,13 +197,26 @@ amdgpu_high_power_start()
 	fi
 }
 
-# Run the shutdown action and give the GPU a moment to settle.
+# The module registers a final reboot callback. Loading it never resets the PC.
+amdgpu_high_power_arm_reset()
+{
+	[ "$amdgpu_high_power_efi_release" != none ] || return 0
+	if [ "$(/usr/bin/uname -r)" != "$amdgpu_high_power_efi_release" ]; then
+		warn "Kernel release changed. Reinstall to rebuild the EFI reset module."
+		return 0
+	fi
+	/sbin/kldload -n /usr/local/libexec/amdgpu-warm-reboot/amdgpu_efi_reset.ko ||
+	    warn "EFI cold reset unavailable. Continuing with the default reset method."
+}
+
 amdgpu_high_power_stop()
 {
 	# rc.shutdown uses faststop. Ordinary service stop and restart skip this.
 	[ "$amdgpu_high_power_invocation" = faststop ] || return 0
-	amdgpu_high_power_prepare || return 1
-	/bin/sleep 1
+	if checkyesno amdgpu_high_power_cross_os; then
+		amdgpu_high_power_arm_reset
+	fi
+	amdgpu_high_power_prepare
 }
 
 # The installer uses this read-only check before changing rc.conf.
@@ -194,6 +230,8 @@ fi
 load_rc_config "$name"
 : "${amdgpu_high_power_enable:=NO}"
 : "${amdgpu_high_power_at_boot:=NO}"
+: "${amdgpu_high_power_cross_os:=NO}"
+: "${amdgpu_high_power_efi_release:=none}"
 : "${amdgpu_high_power_pci:=}"
 amdgpu_high_power_invocation=${1-}
 run_rc_command "$1"
@@ -202,10 +240,8 @@ RC_SERVICE
 
 tab=$(printf '\t')
 # Show all detected AMD GPUs and number those with a usable power control.
-detected=0
 set --
 while IFS="$tab" read -r pci model; do
-	detected=$((detected + 1))
 	if /bin/sh "$hook" --probe "$pci" >/dev/null 2>&1; then
 		set -- "$@" "$pci"
 		printf '  %s) %s  %s\n' "$#" "$pci" "$model"
@@ -228,7 +264,7 @@ if [ -n "$requested_pci" ]; then
 		fi
 	done
 	[ -n "$selected" ] || fail "Requested AMDGPU address $requested_pci is unavailable."
-elif [ "$detected" -eq 1 ]; then
+elif [ "$#" -eq 1 ]; then
 	selected=$1
 else
 	[ -t 0 ] || fail "Multiple AMD GPUs were detected. Run interactively or pass --pci ADDRESS."
@@ -249,16 +285,66 @@ else
 	done
 fi
 
-# Verify the chosen card once more, then install and enable the rc.d hook.
+# Ask before making persistent changes, including when a single GPU was found.
 /bin/sh "$hook" --probe "$selected"
+if [ -z "$cross_os" ] && [ -t 0 ]; then
+	printf '\nStandard mode requests high GPU performance at shutdown.\n'
+	printf 'Cross-OS mode requests profile_peak and tries a UEFI cold reset on every normal reboot.\n'
+	printf 'On supported amd64 systems this builds a kernel module and loads it at shutdown.\n'
+	while :; do
+		printf 'Enable cross-OS mode? [y/N, q to cancel] ' >&2
+		read -r answer || fail "Installation cancelled."
+		case "$answer" in
+			[yY]|[yY][eE][sS]) cross_os=YES; break ;;
+			[nN]|[nN][oO]|"") cross_os=NO; break ;;
+			[qQ]|[qQ][uU][iI][tT]) fail "Installation cancelled." ;;
+			*) printf 'Enter y, n or q.\n' >&2 ;;
+		esac
+	done
+fi
+: "${cross_os:=NO}"
+
+# FreeBSD exposes cold EFI reset to the kernel, with no userland reset selector.
+# Build in the private staging directory. Never install a module from an earlier build.
+build_efi_reset()
+{
+	local source_dir osreldate
+
+	[ "$(/usr/bin/uname -m)" = amd64 ] || return 1
+	[ "$(/sbin/sysctl -n machdep.bootmethod 2>/dev/null)" = UEFI ] || return 1
+	source_dir=$(/usr/bin/dirname "$0")/freebsd
+	[ -f "$source_dir/amdgpu_efi_reset.c" ] && [ -f "$source_dir/Makefile" ] || return 1
+	[ -r /usr/src/sys/sys/param.h ] || return 1
+	osreldate=$(/usr/bin/awk '/^#define[[:space:]]+__FreeBSD_version[[:space:]]/ {print $3; exit}' /usr/src/sys/sys/param.h)
+	[ -n "$osreldate" ] && [ "$osreldate" = "$(/usr/bin/uname -K)" ] || return 1
+	/bin/cp "$source_dir/Makefile" "$source_dir/amdgpu_efi_reset.c" "$staged/" || return 1
+	/usr/bin/make -C "$staged" SYSDIR=/usr/src/sys all || return 1
+	[ -f "$staged/amdgpu_efi_reset.ko" ]
+}
+
+efi_release=none
+if [ "$cross_os" = YES ]; then
+	if build_efi_reset; then
+		module_dir=/usr/local/libexec/amdgpu-warm-reboot
+		/usr/bin/install -d -m 0755 "$module_dir"
+		/usr/bin/install -m 0555 "$staged/amdgpu_efi_reset.ko" "$module_dir/amdgpu_efi_reset.ko"
+		efi_release=$(/usr/bin/uname -r)
+		printf 'Installed EFI cold reset module for FreeBSD %s.\n' "$efi_release"
+	else
+		printf 'WARNING: GPU preparation only. EFI reset needs amd64 UEFI, the bundled module source and matching kernel sources in /usr/src.\n' >&2
+	fi
+fi
+
 rc_dir=/usr/local/etc/rc.d
 /usr/bin/install -d -m 0755 "$rc_dir"
 /usr/bin/install -m 0555 "$hook" "$rc_dir/amdgpu_high_power"
 
-set -- "amdgpu_high_power_pci=$selected"
+set -- "amdgpu_high_power_pci=$selected" "amdgpu_high_power_cross_os=$cross_os" \
+    "amdgpu_high_power_efi_release=$efi_release"
 if [ "$at_boot" = yes ]; then
 	set -- "$@" amdgpu_high_power_at_boot=YES
 fi
 /usr/sbin/sysrc -s amdgpu_high_power "$@" amdgpu_high_power_enable=YES
 printf '\nInstalled and enabled amdgpu_high_power for %s.\n' "$selected"
+printf 'Cross-OS mode: %s\n' "$cross_os"
 printf 'Use shutdown -r now to reboot or shutdown -p now to power off.\n'
