@@ -12,7 +12,8 @@
     Tools and a Windows SDK.
 
 .PARAMETER SdkArchive
-    Path to the pinned GPUPerfAPI ZIP for an offline build from source.
+    Path to a trusted GPUPerfAPI Windows ZIP for an offline build from source.
+    A sibling <archive>.sha256 file enables local checksum verification.
 
 .PARAMETER AdapterId
     Adapter ID reported by amdgpu-warm-reboot.exe --list. If omitted, the

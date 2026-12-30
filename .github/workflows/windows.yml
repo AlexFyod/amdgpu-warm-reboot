@@ -32,6 +32,8 @@ jobs:
           persist-credentials: false
       - name: Build the x64 release package with MSVC
         shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: .\windows\build.ps1 -OutputDirectory .\dist -Package
       - name: Extract the ZIP and test installer staging, GPU selection and the CLI
         shell: powershell

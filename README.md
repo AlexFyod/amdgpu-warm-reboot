@@ -94,7 +94,9 @@ To uninstall, run
 
 ### Build Windows from source
 
-Running the installer from a checkout builds locally with Visual Studio 2022 or newer Build Tools, **Desktop development with C++**, and a Windows SDK. The build downloads [GPUPerfAPI 4.4.1.3](https://github.com/GPUOpen-Tools/gpu_performance_api/releases/expanded_assets/v4.4.1.3) and checks its SHA-256 digest. Pass `-SdkArchive .\GPUPerfAPI-4.4.1.3.zip` for an offline installation from source.
+Running the installer from a checkout builds locally with Visual Studio 2022 or newer Build Tools, **Desktop development with C++**, and a Windows SDK. Each online build, including GitHub Actions, downloads the Windows ZIP from AMD's [latest stable GPUPerfAPI release](https://github.com/GPUOpen-Tools/gpu_performance_api/releases/latest). The build logs the tag and checks the ZIP against GitHub's SHA-256 digest before extraction. Prebuilt packages use the runtime selected when they were built.
+
+For an offline source build, pass `-SdkArchive .\GPUPerfAPI.zip` with a trusted local Windows SDK archive. To verify it, save the published SHA-256 digest in `GPUPerfAPI.zip.sha256` alongside the ZIP. The build warns if the checksum file is absent and stops if verification fails.
 
 Run `.\windows\build.ps1 -OutputDirectory .\out` for a standalone build, or add `-Package` to create the release ZIP. Use a new or empty output directory.
 

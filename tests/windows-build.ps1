@@ -48,6 +48,60 @@ $out = Join-Path $PSScriptRoot ('Windows build ' + [IO.Path]::GetRandomFileName(
 try {
     $stage = Join-Path $out 'stage'
     $null = [IO.Directory]::CreateDirectory($stage)
+
+    # Keep these mocks local so the real source build can download its SDK.
+    & {
+        $fetch = Join-Path $root 'windows\get-gpuperfapi.ps1'
+        $sample = Join-Path $out 'fixture.zip'
+        $destination = Join-Path $out 'download.zip'
+        Set-Content -LiteralPath $sample -Value 'SDK fixture' -Encoding Ascii
+        $hash = (Get-FileHash -LiteralPath $sample).Hash.ToLowerInvariant()
+        $windowsAsset = @{
+            name                 = 'GPUPerfAPI-10.2.0.zip'
+            state                = 'uploaded'
+            browser_download_url = 'https://example.invalid/windows.zip'
+            digest               = "sha256:$hash"
+        }
+        $metadata = @{
+            tag_name = 'v10.2.0'
+            assets   = @(
+                @{ name = 'GPUPerfAPI-Linux-10.2.0.tgz'; state = 'uploaded' }
+                $windowsAsset
+            )
+        }
+        function Invoke-RestMethod($Uri, $Headers, $UserAgent, [switch] $UseBasicParsing) {
+            if ($Uri -ne 'https://api.github.com/repos/GPUOpen-Tools/gpu_performance_api/releases/latest') {
+                throw "Unexpected SDK endpoint: $Uri"
+            }
+            return $metadata
+        }
+        function Invoke-WebRequest($Uri, $OutFile, [switch] $UseBasicParsing) {
+            if ($Uri -ne $windowsAsset.browser_download_url) { throw 'Incorrect SDK asset.' }
+            Copy-Item -LiteralPath $sample -Destination $OutFile
+        }
+        function Assert-SdkFailure([string] $Expected) {
+            try {
+                & $fetch -Destination $destination
+            } catch {
+                if ($_.Exception.Message -like $Expected) { return }
+                throw
+            }
+            throw "Expected SDK error: $Expected"
+        }
+
+        $resolvedTag = & $fetch -Destination $destination
+        if ($resolvedTag -ne $metadata.tag_name) { throw 'Incorrect GPUPerfAPI release tag.' }
+        $windowsAsset.digest = $null
+        Assert-SdkFailure 'GitHub did not provide a valid SHA-256 digest*'
+        $windowsAsset.digest = 'sha256:' + ('0' * 64)
+        Assert-SdkFailure 'GPUPerfAPI SDK archive failed SHA-256 verification*'
+        $metadata.assets += $windowsAsset
+        Assert-SdkFailure 'Expected one Windows SDK ZIP*'
+
+        Set-Content -LiteralPath "$sample.sha256" -Value $hash -Encoding Ascii
+        & $fetch -Destination $destination -SdkArchive $sample
+    }
+
     $source = $root
     $files = @('amdgpu-warm-reboot.exe', 'GPUPerfAPIDX12-x64.dll', 'GPUPerfAPI-LICENSE.txt')
 

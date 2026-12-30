@@ -4,14 +4,15 @@
     Builds the Windows AMDGPU Warm Reboot utility with MSVC.
 
 .DESCRIPTION
-    Verifies the pinned GPUPerfAPI archive, compiles the x64 executable,
+    Fetches the latest stable GPUPerfAPI SDK, compiles the x64 executable,
     and places it beside the Direct3D 12 runtime DLL.
 
 .PARAMETER OutputDirectory
     New or empty directory for the executable and its runtime files.
 
 .PARAMETER SdkArchive
-    Path to the pinned GPUPerfAPI ZIP. If omitted, the script downloads it.
+    Path to a trusted local GPUPerfAPI Windows ZIP. The build checks
+    <archive>.sha256 when present.
 
 .PARAMETER Package
     Create a Windows x64 release ZIP containing the installer, binaries,
@@ -59,19 +60,8 @@ if (Get-ChildItem -LiteralPath $OutputDirectory -Force) {
 $work = Join-Path $OutputDirectory ([IO.Path]::GetRandomFileName())
 [void] [IO.Directory]::CreateDirectory($work)
 try {
-    # Verify a private copy before extracting any headers or loading the DLL.
     $zip = Join-Path $work 'GPUPerfAPI.zip'
-    $version = '4.4.1.3'
-    $sha256 = '2e3eed3651f86f2a629ad7efe5bd28d14a769c2a91deeb26c5e4904eadbe1465'
-    if ($SdkArchive) {
-        Copy-Item -LiteralPath $SdkArchive -Destination $zip
-    } else {
-        $url = "https://github.com/GPUOpen-Tools/gpu_performance_api/releases/download/v$version/GPUPerfAPI-$version.zip"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
-    }
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $sha256) {
-        throw "Expected the official GPUPerfAPI-$version.zip archive. SHA-256 verification failed."
-    }
+    $sdkTag = & (Join-Path $PSScriptRoot 'get-gpuperfapi.ps1') -Destination $zip -SdkArchive $SdkArchive
 
     $sdk = Join-Path $work 'sdk'
     Expand-Archive -LiteralPath $zip -DestinationPath $sdk
@@ -125,7 +115,10 @@ try {
         Copy-Item -LiteralPath $license.FullName -Destination $licensePath
     } elseif ($Package) {
         # Use the matching source tag if the binary archive lacks AMD's notice.
-        $licenseUrl = "https://raw.githubusercontent.com/GPUOpen-Tools/gpu_performance_api/v$version/LICENSE.txt"
+        if (-not $sdkTag) {
+            throw 'Offline packaging requires a GPUPerfAPI SDK archive containing the AMD license.'
+        }
+        $licenseUrl = "https://raw.githubusercontent.com/GPUOpen-Tools/gpu_performance_api/$sdkTag/LICENSE.txt"
         Invoke-WebRequest -UseBasicParsing -Uri $licenseUrl -OutFile $licensePath
     }
 
