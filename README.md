@@ -1,10 +1,10 @@
 # AMDGPU Warm Reboot
 
-A shutdown workaround for AMD Radeon cards that fail to initialize after a warm reboot. Developed for an unstable RX 7900 XTX. The default installation requests `high` before an orderly reboot or poweroff.
+A shutdown workaround for AMD Radeon cards that fail to initialize after a warm reboot. Developed for an unstable RX 7900 XTX. Linux and FreeBSD request `high` by default. The [Windows utility](#windows) uses AMD GPUPerfAPI to request peak clocks briefly.
 
 ## Rebooting into a different OS
 
-Install **on the system you reboot from**. For example, to switch from Arch through rEFInd, run this in a terminal from the checkout.
+Install **on the system you reboot from**. To leave Windows, see [Windows](#windows). To switch from Arch through rEFInd, run this in a terminal from the checkout.
 
 ```sh
 sudo ./install-amdgpu-warm-reboot-systemd.sh
@@ -16,15 +16,15 @@ On FreeBSD, run the following as root from the checkout.
 ./install-amdgpu-warm-reboot-freebsd.sh
 ```
 
-The installer scans for GPUs with AMDGPU power controls. If it finds several, enter the number next to the affected card. With a single eligible GPU, selection is automatic.
+The Linux and FreeBSD installers scan for GPUs with AMDGPU power controls. If an installer finds several, enter the number next to the affected card. With a single eligible GPU, selection is automatic.
 
-After GPU selection, all three installers ask **Enable cross-OS mode?** Enter `y` to enable it. Press Enter or type `n` for standard mode. Enter `q` to cancel before any persistent changes. The installer saves both choices and leaves the machine running.
+After GPU selection, the installers ask **Enable cross-OS mode?** Enter `y` to enable it. Press Enter or type `n` for standard mode. Enter `q` to cancel before any persistent changes. The installer saves both choices and leaves the machine running.
 
 Reboot normally on Linux or use `shutdown -r now` on FreeBSD. Choose the destination in your existing boot menu. No installation is needed on the destination.
 
-Cross-OS mode requests [`profile_peak`](https://docs.kernel.org/gpu/amdgpu/thermal.html#power-dpm-force-performance-level) on the selected GPU during shutdown. This profiling mode restricts low-power transitions while the driver still controls the card. The hook checks the policy again after one second and falls back to `high` if the request fails or the policy changes.
+On Linux and FreeBSD, cross-OS mode requests [`profile_peak`](https://docs.kernel.org/gpu/amdgpu/thermal.html#power-dpm-force-performance-level) on the selected GPU during shutdown. This profiling mode restricts low-power transitions while the driver still controls the card. The hook checks the policy again after one second and falls back to `high` if the request fails or the policy changes.
 
-### Cold reset support
+### Cold reset support on Linux and FreeBSD
 
 The reset request applies to **all normal reboots from that installation**, including back into itself. Firmware determines the actual reset. A cold reset request cannot guarantee time without power. If the reset mechanism is unavailable, the GPU hook still runs.
 
@@ -49,7 +49,50 @@ Use `--arm efi` or `--arm pci` in place of `--reboot …` to select the method f
 
 Timed power-off accepts 2–1440 minutes and requires `rtc0` with a writable wake alarm. The helper leaves existing alarms alone. Automatic power-on depends on the motherboard supporting and enabling RTC wake from S5. If it stays off, use the power button. The normal boot menu timeout still applies.
 
-## Installation
+## Windows
+
+The experimental Windows service prepares the selected GPU when **leaving Windows**. For a freeze while booting Windows from Arch, install the Linux hook on Arch. A Windows utility needs a working display driver before it can request clocks.
+
+Use x64 Windows 11 with the AMD graphics driver, 64-bit PowerShell 5.1 or later and Visual Studio 2022 or newer Build Tools with **Desktop development with C++** and a Windows SDK. The utility uses Direct3D 12 and [GPUPerfAPI](https://gpuopen.com/gpuperfapi/) directly. You do not need to configure an Adrenalin tuning profile.
+
+From the checkout in an **administrator PowerShell** window, run
+
+```powershell
+.\install-amdgpu-warm-reboot-windows.ps1
+```
+
+The installer downloads and verifies [GPUPerfAPI 4.4.1.3](https://github.com/GPUOpen-Tools/gpu_performance_api/releases/expanded_assets/v4.4.1.3) by SHA-256, builds the utility with MSVC, and lists AMD hardware adapters. For an offline build, pass `-SdkArchive .\GPUPerfAPI-4.4.1.3.zip`.
+
+Select the discrete Radeon if both it and an integrated GPU appear. Before installing the service, the installer checks that GPUPerfAPI can open the selected adapter without changing clock policy. Identical DXGI hardware IDs are rejected to prevent a switch to the wrong GPU after a reboot.
+
+Both modes request [peak clocks](https://gpuopen.com/manuals/gpu_performance_api_manual/api_functions/gpa_opencontext/) for one second on an orderly shutdown or restart. The automatic `AmdGpuWarmReboot` service runs as LocalService and waits for a [Windows service notification](https://learn.microsoft.com/en-us/windows/win32/services/service-control-handler-function). Manually stopping it skips GPU preparation.
+
+| Installer choice | When the service opens the GPUPerfAPI context |
+| --- | --- |
+| Standard (default) | At preshutdown, while more driver services are available. |
+| Cross-OS | At the later shutdown notification, closer to the reset. The driver or Event Log may already be unavailable. |
+
+Windows controls the reset method in both modes. The utility cannot select a UEFI cold reset or guarantee how long the GPU stays powered off. GPUPerfAPI can restore the prior clocks as soon as the context closes. A successful request confirms neither the physical clocks nor their persistence through driver shutdown. The installer checks the interactive session. Driver support in the service session may differ.
+
+Rerun the installer to update or change modes. For unattended setup, pass `-AdapterId` with the ID from `--list` and either `-CrossOS` or `-CrossOS:$false`. Look under **Event Viewer → Windows Logs → Application** for source `AmdGpuWarmReboot`.
+
+```powershell
+$tool = "$env:ProgramFiles\AmdGpuWarmReboot\amdgpu-warm-reboot.exe"
+& $tool --list
+& $tool --check
+```
+
+`--prepare` briefly requests peak clocks and returns without restarting. **Save your work before using `--reboot`.** It requests an immediate, orderly Windows restart while the context is open. If preparation fails, it skips the restart. Applications can still cancel a restart. The service makes another request during shutdown.
+
+To uninstall, run
+
+```powershell
+.\install-amdgpu-warm-reboot-windows.ps1 -Uninstall
+```
+
+For a build without installation, run `.\windows\build.ps1 -OutputDirectory .\out` with an empty output directory. The Windows build check in `tests\windows-build.ps1` uses the real SDK without starting a service or requesting a restart. The offline test `tests/windows.sh` exercises the CLI and service against simulated Windows and GPUPerfAPI calls.
+
+## Linux and FreeBSD installation
 
 Boot with a working AMDGPU driver. Run the installer for your system as root from this directory.
 
@@ -71,7 +114,7 @@ AMDGPU_PCI_BDF=0000:03:00.0 ./install-amdgpu-warm-reboot-systemd.sh --cross-os
 ./install-amdgpu-warm-reboot-freebsd.sh --pci pci0:3:0:0 --cross-os
 ```
 
-## Operation
+## Linux and FreeBSD operation
 
 - **Linux** uses `amdgpu-pre-reboot`. Its stop hook also runs on a manual service stop or restart, which can leave the GPU at `high` or `profile_peak` for the rest of the session and increase power consumption. Check the current policy with `/usr/local/bin/amdgpu-pre-reboot.sh --check`.
 - **FreeBSD** uses `amdgpu_high_power`. Check the policy with `service amdgpu_high_power check` and use `shutdown -r now` or `shutdown -p now` to run the hook. Pass `--at-boot` during installation to also request `high` after AMDGPU attaches. This can increase idle power use.

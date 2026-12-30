@@ -1,0 +1,30 @@
+name: Windows build
+
+on:
+  push:
+    paths:
+      - 'windows/**'
+      - 'install-amdgpu-warm-reboot-windows.ps1'
+      - 'tests/windows-build.ps1'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'install-amdgpu-warm-reboot-windows.ps1'
+      - 'tests/windows-build.ps1'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build with MSVC and test GPU selection without installing
+        shell: powershell
+        run: .\tests\windows-build.ps1
