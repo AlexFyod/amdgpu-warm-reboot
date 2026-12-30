@@ -1,6 +1,9 @@
 #requires -Version 5.1
-# Compile with the real Windows SDK and AMD headers. No service or reboot required.
-param([string] $SdkArchive)
+# Exercise the installer's staging and prompts without registering a service.
+param(
+    [string] $SdkArchive,
+    [string] $PackagePath
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $installer = Join-Path $root 'install-amdgpu-warm-reboot-windows.ps1'
@@ -8,10 +11,10 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$errors)
 if ($errors) { throw ($errors -join [Environment]::NewLine) }
 
-# Exercise only the two prompt functions, without running any installer actions.
+# Load only the functions that can run on a hosted machine without a Radeon.
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in @('Select-AmdAdapter', 'Read-CrossOSMode')) {
+        $statement.Name -in @('Initialize-InstallFiles', 'Select-AmdAdapter', 'Read-CrossOSMode')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -43,15 +46,47 @@ if ($null -ne (Read-CrossOSMode)) { throw 'Mode cancellation failed.' }
 
 $out = Join-Path $PSScriptRoot ('Windows build ' + [IO.Path]::GetRandomFileName())
 try {
-    & (Join-Path $root 'windows\build.ps1') -OutputDirectory $out -SdkArchive $SdkArchive
-    if (!(Test-Path -LiteralPath (Join-Path $out 'GPUPerfAPIDX12-x64.dll'))) {
-        throw 'Missing runtime DLL.'
+    $stage = Join-Path $out 'stage'
+    $null = [IO.Directory]::CreateDirectory($stage)
+    $source = $root
+    $files = @('amdgpu-warm-reboot.exe', 'GPUPerfAPIDX12-x64.dll', 'GPUPerfAPI-LICENSE.txt')
+
+    if ($PackagePath) {
+        $source = Join-Path $out 'extracted'
+        Expand-Archive -LiteralPath $PackagePath -DestinationPath $source
+        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'LICENSE', 'README.md') {
+            $original = Get-FileHash -LiteralPath (Join-Path $root $file)
+            $packaged = Get-FileHash -LiteralPath (Join-Path $source $file)
+            if ($original.Hash -ne $packaged.Hash) {
+                throw "Incorrect release file: $file"
+            }
+        }
+        if (Test-Path -LiteralPath (Join-Path $source 'windows\build.ps1')) {
+            throw 'The packaged installer would build from source.'
+        }
     }
-    $exe = Join-Path $out 'amdgpu-warm-reboot.exe'
+
+    Initialize-InstallFiles -SourceRoot $source -Destination $stage -Files $files -SdkArchive $SdkArchive
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'GPUPerfAPIDX12-x64.dll') -PathType Leaf)) {
+        throw 'Missing GPUPerfAPI runtime DLL.'
+    }
+    $exe = Join-Path $stage 'amdgpu-warm-reboot.exe'
     & $exe --help
     if ($LASTEXITCODE -ne 0) { throw 'Cannot start utility.' }
     & $exe --list
     if ($LASTEXITCODE -ne 0) { throw 'DXGI discovery failed.' }
+
+    if ($PackagePath) {
+        # A partial extraction must fail before the installer tries to run the EXE.
+        Remove-Item -LiteralPath (Join-Path $source 'bin\GPUPerfAPIDX12-x64.dll')
+        $rejected = $false
+        try {
+            Initialize-InstallFiles -SourceRoot $source -Destination $stage -Files $files
+        } catch {
+            $rejected = $_.Exception.Message -like 'Missing bin\GPUPerfAPIDX12-x64.dll*'
+        }
+        if (-not $rejected) { throw 'Incomplete release package was accepted.' }
+    }
 } finally {
     if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 }

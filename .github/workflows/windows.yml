@@ -13,18 +13,51 @@ on:
       - 'install-amdgpu-warm-reboot-windows.ps1'
       - 'tests/windows-build.ps1'
       - '.github/workflows/windows.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  PACKAGE: amdgpu-warm-reboot-windows-x64.zip
+
 jobs:
   build:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Build with MSVC and test GPU selection without installing
+      - name: Build the x64 release package with MSVC
         shell: powershell
-        run: .\tests\windows-build.ps1
+        run: .\windows\build.ps1 -OutputDirectory .\dist -Package
+      - name: Extract the ZIP and test installer staging, GPU selection and the CLI
+        shell: powershell
+        run: .\tests\windows-build.ps1 -PackagePath ".\dist\$env:PACKAGE"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.PACKAGE }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.PACKAGE }}
+          skip-decompress: true
+      - name: Attach the tested ZIP and SHA-256 checksum to the published release
+        if: ${{ !contains(github.event.release.assets.*.name, env.PACKAGE) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "$PACKAGE" "$PACKAGE.sha256"

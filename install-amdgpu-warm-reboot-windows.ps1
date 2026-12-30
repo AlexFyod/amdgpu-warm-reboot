@@ -5,13 +5,14 @@
     Installs, updates, or removes the AMDGPU Warm Reboot service.
 
 .DESCRIPTION
-    Builds the x64 utility, selects an AMD adapter, and checks GPUPerfAPI
-    access before registering the service. Run in an elevated PowerShell
-    session on x64 Windows with Visual Studio C++ Build Tools and a Windows SDK.
+    Run in an elevated PowerShell session from the extracted Windows x64
+    release ZIP. The installer uses the bundled executable and GPUPerfAPI
+    runtime, prompts for an AMD adapter, and checks access before installation.
+    Running from a source checkout builds locally with Visual Studio C++ Build
+    Tools and a Windows SDK.
 
 .PARAMETER SdkArchive
-    Path to the pinned GPUPerfAPI ZIP for an offline build. The build downloads
-    the archive from AMD's release if this argument is omitted.
+    Path to the pinned GPUPerfAPI ZIP for an offline build from source.
 
 .PARAMETER AdapterId
     Adapter ID reported by amdgpu-warm-reboot.exe --list. If omitted, the
@@ -27,7 +28,7 @@
 
 .EXAMPLE
     .\install-amdgpu-warm-reboot-windows.ps1
-    Builds and installs the utility with interactive selection.
+    Installs the utility with interactive selection.
 
 .EXAMPLE
     .\install-amdgpu-warm-reboot-windows.ps1 -Uninstall
@@ -61,6 +62,35 @@ $binary = '"{0}" --service' -f (Join-Path $root $exe)
 $parameters = "HKLM:\SYSTEM\CurrentControlSet\Services\$name\Parameters"
 $eventSource = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$name"
 $managedFiles = @($exe, 'GPUPerfAPIDX12-x64.dll', 'GPUPerfAPI-LICENSE.txt')
+
+function Initialize-InstallFiles {
+    param(
+        [string] $SourceRoot,
+        [string] $Destination,
+        [string[]] $Files,
+        [string] $SdkArchive
+    )
+
+    # A checkout always builds its own revision, even if it contains old binaries.
+    $buildScript = Join-Path $SourceRoot 'windows\build.ps1'
+    if (Test-Path -LiteralPath $buildScript -PathType Leaf) {
+        & $buildScript -OutputDirectory $Destination -SdkArchive $SdkArchive
+        return
+    }
+
+    if ($SdkArchive) {
+        throw 'Use -SdkArchive from a source checkout. The release includes the GPUPerfAPI runtime.'
+    }
+
+    $bin = Join-Path $SourceRoot 'bin'
+    foreach ($file in $Files) {
+        $path = Join-Path $bin $file
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing bin\$file. Extract the entire Windows x64 release ZIP before running the installer."
+        }
+        Copy-Item -LiteralPath $path -Destination $Destination
+    }
+}
 
 function Select-AmdAdapter {
     param(
@@ -174,11 +204,11 @@ if (-not $existing -and ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralP
     throw "No matching service owns the existing installation directory or event source for $name."
 }
 
-# Build under Program Files so the staged EXE and DLL inherit its access controls.
+# Stage under Program Files so the EXE and DLL inherit its access controls.
 $stage = Join-Path (Split-Path -Parent $root) ("$name-" + [IO.Path]::GetRandomFileName())
 $null = New-Item -Path $stage -ItemType Directory
 try {
-    & (Join-Path $PSScriptRoot 'windows\build.ps1') -OutputDirectory $stage -SdkArchive $SdkArchive
+    Initialize-InstallFiles -SourceRoot $PSScriptRoot -Destination $stage -Files $managedFiles -SdkArchive $SdkArchive
     $tool = Join-Path $stage $exe
     $lines = @(& $tool --list)
     if ($LASTEXITCODE -ne 0) {

@@ -13,15 +13,25 @@
 .PARAMETER SdkArchive
     Path to the pinned GPUPerfAPI ZIP. If omitted, the script downloads it.
 
+.PARAMETER Package
+    Create a Windows x64 release ZIP containing the installer, binaries,
+    documentation, and licenses.
+
 .EXAMPLE
     .\windows\build.ps1 -OutputDirectory .\out
+
+.EXAMPLE
+    .\windows\build.ps1 -OutputDirectory .\dist -Package
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string] $OutputDirectory,
-    [string] $SdkArchive
+
+    [string] $SdkArchive,
+
+    [switch] $Package
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,12 +108,37 @@ try {
         $compiler.Dispose()
     }
 
-    Copy-Item -LiteralPath (Join-Path $work 'amdgpu-warm-reboot.exe') -Destination $OutputDirectory
-    Copy-Item -LiteralPath $dll.FullName -Destination $OutputDirectory
+    $bin = $OutputDirectory
+    if ($Package) {
+        $bundle = Join-Path $work 'package'
+        $bin = Join-Path $bundle 'bin'
+        $null = [IO.Directory]::CreateDirectory($bin)
+    }
+
+    Copy-Item -LiteralPath (Join-Path $work 'amdgpu-warm-reboot.exe') -Destination $bin
+    Copy-Item -LiteralPath $dll.FullName -Destination $bin
+    $licensePath = Join-Path $bin 'GPUPerfAPI-LICENSE.txt'
     $license = $files | Where-Object BaseName -eq 'LICENSE' |
+        Where-Object { Select-String -LiteralPath $_.FullName -SimpleMatch 'Advanced Micro Devices' -Quiet } |
         Sort-Object { $_.FullName.Length } | Select-Object -First 1
     if ($license) {
-        Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $OutputDirectory 'GPUPerfAPI-LICENSE.txt')
+        Copy-Item -LiteralPath $license.FullName -Destination $licensePath
+    } elseif ($Package) {
+        # Use the matching source tag if the binary archive lacks AMD's notice.
+        $licenseUrl = "https://raw.githubusercontent.com/GPUOpen-Tools/gpu_performance_api/v$version/LICENSE.txt"
+        Invoke-WebRequest -UseBasicParsing -Uri $licenseUrl -OutFile $licensePath
+    }
+
+    if ($Package) {
+        $repo = Split-Path -Parent $PSScriptRoot
+        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'README.md', 'LICENSE') {
+            Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $bundle
+        }
+
+        # Keep the installer at the archive root and the compiler workspace outside it.
+        $archive = Join-Path $OutputDirectory 'amdgpu-warm-reboot-windows-x64.zip'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $archive)
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

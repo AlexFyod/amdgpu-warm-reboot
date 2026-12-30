@@ -53,15 +53,17 @@ Timed power-off accepts 2–1440 minutes and requires `rtc0` with a writable wak
 
 The experimental Windows service prepares the selected GPU when **leaving Windows**. For a freeze while booting Windows from Arch, install the Linux hook on Arch. A Windows utility needs a working display driver before it can request clocks.
 
-Use x64 Windows 11 with the AMD graphics driver, 64-bit PowerShell 5.1 or later and Visual Studio 2022 or newer Build Tools with **Desktop development with C++** and a Windows SDK. The utility uses Direct3D 12 and [GPUPerfAPI](https://gpuopen.com/gpuperfapi/) directly. You do not need to configure an Adrenalin tuning profile.
+### Install the prebuilt Windows package
 
-From the checkout in an **administrator PowerShell** window, run
+Use x64 Windows 11 with the AMD graphics driver and 64-bit PowerShell 5.1 or later. The release includes the compiled utility and [GPUPerfAPI](https://gpuopen.com/gpuperfapi/) runtime. No Visual Studio installation or Adrenalin tuning profile is required.
+
+1. Download **`amdgpu-warm-reboot-windows-x64.zip`** from [GitHub Releases](https://github.com/AlexFyod/amdgpu-warm-reboot/releases). GitHub's automatic source archives are for local builds.
+2. Extract the entire ZIP into a new folder. Keep the `bin` folder next to the installer.
+3. Open **PowerShell as administrator** in the extracted folder and run
 
 ```powershell
 .\install-amdgpu-warm-reboot-windows.ps1
 ```
-
-The installer downloads and verifies [GPUPerfAPI 4.4.1.3](https://github.com/GPUOpen-Tools/gpu_performance_api/releases/expanded_assets/v4.4.1.3) by SHA-256, builds the utility with MSVC, and lists AMD hardware adapters. For an offline build, pass `-SdkArchive .\GPUPerfAPI-4.4.1.3.zip`.
 
 Select the discrete Radeon if both it and an integrated GPU appear. Before installing the service, the installer checks that GPUPerfAPI can open the selected adapter without changing clock policy. Identical DXGI hardware IDs are rejected to prevent a switch to the wrong GPU after a reboot.
 
@@ -74,7 +76,7 @@ Both modes request [peak clocks](https://gpuopen.com/manuals/gpu_performance_api
 
 Windows controls the reset method in both modes. The utility cannot select a UEFI cold reset or guarantee how long the GPU stays powered off. GPUPerfAPI can restore the prior clocks as soon as the context closes. A successful request confirms neither the physical clocks nor their persistence through driver shutdown. The installer checks the interactive session. Driver support in the service session may differ.
 
-Rerun the installer to update or change modes. For unattended setup, pass `-AdapterId` with the ID from `--list` and either `-CrossOS` or `-CrossOS:$false`. Look under **Event Viewer → Windows Logs → Application** for source `AmdGpuWarmReboot`.
+To update, extract the new release and run its installer. Rerun the current installer to change modes. For unattended setup, pass `-AdapterId` with the ID from `--list` and either `-CrossOS` or `-CrossOS:$false`. Look under **Event Viewer → Windows Logs → Application** for source `AmdGpuWarmReboot`.
 
 ```powershell
 $tool = "$env:ProgramFiles\AmdGpuWarmReboot\amdgpu-warm-reboot.exe"
@@ -90,7 +92,15 @@ To uninstall, run
 .\install-amdgpu-warm-reboot-windows.ps1 -Uninstall
 ```
 
-For a build without installation, run `.\windows\build.ps1 -OutputDirectory .\out` with an empty output directory. The Windows build check in `tests\windows-build.ps1` uses the real SDK without starting a service or requesting a restart. The offline test `tests/windows.sh` exercises the CLI and service against simulated Windows and GPUPerfAPI calls.
+### Build Windows from source
+
+Running the installer from a checkout builds locally with Visual Studio 2022 or newer Build Tools, **Desktop development with C++**, and a Windows SDK. The build downloads [GPUPerfAPI 4.4.1.3](https://github.com/GPUOpen-Tools/gpu_performance_api/releases/expanded_assets/v4.4.1.3) and checks its SHA-256 digest. Pass `-SdkArchive .\GPUPerfAPI-4.4.1.3.zip` for an offline installation from source.
+
+Run `.\windows\build.ps1 -OutputDirectory .\out` for a standalone build, or add `-Package` to create the release ZIP. Use a new or empty output directory.
+
+The [Windows build workflow](https://github.com/AlexFyod/amdgpu-warm-reboot/actions/workflows/windows.yml) extracts the ZIP, tests installer staging and GPU selection, and runs `--help` and `--list`. The offline test `tests/windows.sh` exercises the CLI and service against simulated Windows and GPUPerfAPI calls.
+
+Successful runs provide a downloadable ZIP in Actions. Publishing a GitHub release or prerelease also attaches the ZIP and its `.sha256` checksum to that release. For immutable releases, attach the Actions artifact for the release commit to the draft before publishing.
 
 ## Linux and FreeBSD installation
 
