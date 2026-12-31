@@ -15,11 +15,17 @@ inline void check_gpa(GpaStatus status, const char* operation)
     }
 }
 
+struct CleanupStatus
+{
+    GpaStatus closed;
+    GpaStatus destroyed;
+};
+
 // Initialize GPA before D3D12 device creation and destroy it before releasing
-// the device. The caller owns the device across this entire call.
+// the device. Report cleanup separately because while_open can queue a reboot.
 template <typename CreateDevice, typename WhileOpen>
-void with_profile(GpaFunctionTable& api, bool probe, CreateDevice create_device,
-                  WhileOpen while_open)
+[[nodiscard]] CleanupStatus with_profile(GpaFunctionTable& api, bool probe, CreateDevice create_device,
+                                         WhileOpen while_open)
 {
     check_gpa(api.GpaInitialize(kGpaInitializeDefaultBit), "GpaInitialize");
     GpaContextId context = nullptr;
@@ -37,10 +43,7 @@ void with_profile(GpaFunctionTable& api, bool probe, CreateDevice create_device,
         throw;
     }
 
-    auto closed = api.GpaCloseContext(context);
-    auto destroyed = api.GpaDestroy();
-    check_gpa(closed, "GpaCloseContext");
-    check_gpa(destroyed, "GpaDestroy");
+    return {api.GpaCloseContext(context), api.GpaDestroy()};
 }
 
 } // namespace warm_reboot

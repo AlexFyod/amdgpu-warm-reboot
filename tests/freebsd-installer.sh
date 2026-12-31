@@ -46,6 +46,13 @@ case "${0##*/}" in
             *) exit 2 ;;
         esac ;;
     id) echo 0 ;;
+    ps)
+        [ "$1 $2" = '-ww -p' ] || exit 1
+        if [ "$3" = 987654 ]; then
+            echo "    1 /bin/sh /etc/rc.shutdown $(cat "$BOX/reason")"
+        else
+            echo '987654 /usr/sbin/boottrace amdgpu_high_power faststop'
+        fi ;;
     pciconf)
         echo 'drmn0@pci0:12:0:0: class=0x030000 vendor=0x1002'
         echo '    device = Raphael'
@@ -107,13 +114,13 @@ case "${0##*/}" in
 esac
 STUB
 chmod +x "$tmp/tools/mock"
-for tool in uname id pciconf sysctl sleep install sysrc logger make kldload kldstat kldunload; do
+for tool in uname id ps pciconf sysctl sleep install sysrc logger make kldload kldstat kldunload; do
     ln -s mock "$tmp/tools/$tool"
 done
 for tool in sh awk cat mktemp rm rmdir mkdir cp dirname grep sed; do
     ln -s "$(command -v "$tool")" "$tmp/tools/$tool"
 done
-mock() { env -i BOX="$tmp" PATH="$tmp/tools" TMPDIR="$tmp" SHELL="$BASH" "$@"; }
+mock() { env -i BOX="$tmp" PATH="$tmp/tools" TMPDIR="$tmp" SHELL="$BASH" rc_shutdown="${shutdown_type:-reboot}" "$@"; }
 configure() { mock sh "$tmp/installer" --pci pci0:3:0:0 "$@" < /dev/null > "$tmp/menu"; }
 interactive() {
     mock "$(command -v script)" -qec 'exec sh "$BOX/installer"' /dev/null <<< "$1" > "$tmp/menu"
@@ -155,7 +162,21 @@ configure --cross-os --at-boot
 check_writes start high
 check_writes prepare high
 check_writes stop ''
+echo auto > "$tmp/level"
+shutdown_type=single mock sh "$tmp/rc/amdgpu_high_power" faststop
+[[ $(<"$tmp/level") == auto && ! -s $tmp/writes ]]
 [[ ! -e $tmp/loads ]]
+traced_stop() {
+    echo "$1" > "$tmp/reason"
+    env -i BOX="$tmp" PATH="$tmp/tools" rc_boottrace=YES sh "$tmp/rc/amdgpu_high_power" faststop
+}
+traced_stop single
+traced_stop unknown 2>"$tmp/trace-warning"
+grep -q 'Cannot determine' "$tmp/trace-warning"
+[[ $(<"$tmp/level") == auto && ! -s $tmp/writes && ! -e $tmp/loads ]]
+traced_stop reboot
+[[ $(<"$tmp/writes") == profile_peak && $(<"$tmp/loads") == simulated ]]
+rm "$tmp/loads"
 check_writes faststop profile_peak
 [[ $(<"$tmp/loads") == simulated ]]
 rm "$tmp/loads"
@@ -164,6 +185,7 @@ check_writes faststop profile_peak
 [[ $(<"$tmp/loads") == simulated ]]
 rm "$tmp/load-failure" "$tmp/loads"
 configure --no-cross-os
+check_writes start ''
 check_writes faststop high
 [[ ! -e $tmp/loads ]]
 configure --cross-os

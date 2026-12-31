@@ -18,7 +18,7 @@ fail()
 
 # Read options, then confirm the installer is running as root on FreeBSD.
 requested_pci=
-at_boot=no
+at_boot=NO
 cross_os=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -27,7 +27,7 @@ while [ "$#" -gt 0 ]; do
 			requested_pci=$2
 			shift
 			;;
-		--at-boot) at_boot=yes ;;
+		--at-boot) at_boot=YES ;;
 		--cross-os|--no-cross-os)
 			[ -z "$cross_os" ] || fail "Specify only one cross-OS option."
 			if [ "$1" = --cross-os ]; then cross_os=YES; else cross_os=NO; fi
@@ -209,10 +209,38 @@ amdgpu_high_power_arm_reset()
 	    warn "EFI cold reset unavailable. Continuing with the default reset method."
 }
 
+# With boot tracing, rc.subr runs this hook in a separate process without
+# exporting rc_shutdown. Look for init's rc.shutdown invocation above boottrace.
+amdgpu_high_power_traced_reboot()
+{
+	local args depth pid
+
+	pid=$PPID
+	for depth in 1 2 3 4; do
+		case "$pid" in
+			''|0|1|*[!0-9]*) break ;;
+		esac
+		read -r pid args <<EOF
+$(/bin/ps -ww -p "$pid" -o ppid= -o args=)
+EOF
+		case "$args " in
+			*"/rc.shutdown reboot "*) return 0 ;;
+			*"/rc.shutdown single "*) return 1 ;;
+		esac
+	done
+	warn "Cannot determine traced shutdown reason. Skipping GPU preparation."
+	return 1
+}
+
 amdgpu_high_power_stop()
 {
 	# rc.shutdown uses faststop. Ordinary service stop and restart skip this.
 	[ "$amdgpu_high_power_invocation" = faststop ] || return 0
+	# A transition to single-user mode also calls faststop without a reset.
+	[ "${rc_shutdown-}" != single ] || return 0
+	if [ -z "${rc_shutdown-}" ] && [ -n "${rc_boottrace-}" ]; then
+		amdgpu_high_power_traced_reboot || return 0
+	fi
 	if checkyesno amdgpu_high_power_cross_os; then
 		amdgpu_high_power_arm_reset
 	fi
@@ -339,12 +367,10 @@ rc_dir=/usr/local/etc/rc.d
 /usr/bin/install -d -m 0755 "$rc_dir"
 /usr/bin/install -m 0555 "$hook" "$rc_dir/amdgpu_high_power"
 
-set -- "amdgpu_high_power_pci=$selected" "amdgpu_high_power_cross_os=$cross_os" \
-    "amdgpu_high_power_efi_release=$efi_release"
-if [ "$at_boot" = yes ]; then
-	set -- "$@" amdgpu_high_power_at_boot=YES
-fi
-/usr/sbin/sysrc -s amdgpu_high_power "$@" amdgpu_high_power_enable=YES
+# Write both modes explicitly so reinstalling without --at-boot clears it.
+/usr/sbin/sysrc -s amdgpu_high_power "amdgpu_high_power_pci=$selected" \
+    "amdgpu_high_power_cross_os=$cross_os" "amdgpu_high_power_efi_release=$efi_release" \
+    "amdgpu_high_power_at_boot=$at_boot" amdgpu_high_power_enable=YES
 printf '\nInstalled and enabled amdgpu_high_power for %s.\n' "$selected"
 printf 'Cross-OS mode: %s\n' "$cross_os"
 printf 'Use shutdown -r now to reboot or shutdown -p now to power off.\n'

@@ -66,7 +66,7 @@ With the Linux shutdown service active, the following commands also work directl
 
 Use `--arm efi` or `--arm pci` in place of `--reboot …` to select the method for this session without restarting. The reboot command skips systemd's automatic kexec and soft reboot paths. If the shutdown request is rejected, the helper attempts to restore its changes.
 
-Timed power-off accepts 2–1440 minutes and requires `rtc0` with a writable wake alarm. The helper leaves existing alarms alone. Automatic power-on depends on the motherboard supporting and enabling RTC wake from S5. If it stays off, use the power button. The normal boot menu timeout still applies.
+Timed power-off accepts 2–1440 minutes and requires `rtc0` with a writable wake alarm. The helper leaves existing alarms alone. A clock with one-minute resolution can wake up to 59 seconds early. Automatic power-on depends on the motherboard supporting and enabling RTC wake from S5. If it stays off, use the power button. The normal boot menu timeout still applies.
 
 ## Windows
 
@@ -97,13 +97,15 @@ Windows controls the reset method in both modes. The utility cannot select a UEF
 
 To update, extract the new release and run its installer. Rerun the current installer to change modes. For unattended setup, pass `-AdapterId` with the ID from `--list` and either `-CrossOS` or `-CrossOS:$false`. Look under **Event Viewer → Windows Logs → Application** for source `AmdGpuWarmReboot`.
 
+If an update or removal fails, the installer tries to restore the previous files and settings and restart a previously running service. If recovery is incomplete, it reports the location of the retained backup in Program Files.
+
 ```powershell
 $tool = "$env:ProgramFiles\AmdGpuWarmReboot\amdgpu-warm-reboot.exe"
 & $tool --list
 & $tool --check
 ```
 
-`--prepare` briefly requests peak clocks and returns without restarting. **Save your work before using `--reboot`.** It requests an immediate, orderly Windows restart while the context is open. If preparation fails, it skips the restart. Applications can still cancel a restart. The service makes another request during shutdown.
+`--prepare` briefly requests peak clocks and returns without restarting. **Save your work before using `--reboot`.** It requests an immediate, orderly Windows restart while the context is open. If preparation fails, it skips the restart. After Windows accepts the request, the command returns success even if GPUPerfAPI cleanup produces a warning. Applications can still cancel a restart. The service makes another request during shutdown.
 
 For removal, see [Uninstall](#uninstall).
 
@@ -117,7 +119,9 @@ Run `.\windows\build.ps1 -OutputDirectory .\out` for a standalone build, or add 
 
 The [Windows build workflow](https://github.com/AlexFyod/amdgpu-warm-reboot/actions/workflows/windows.yml) extracts the ZIP, tests installer staging and GPU selection, and runs `--help` and `--list`. The offline test `tests/windows.sh` exercises the CLI and service against simulated Windows and GPUPerfAPI calls.
 
-Successful runs provide a downloadable ZIP in Actions. Publishing a GitHub release or prerelease also attaches the ZIP and its `.sha256` checksum to that release. For immutable releases, attach the Actions artifact for the release commit to the draft before publishing.
+Successful runs provide the ZIP and a separate `.sha256` checksum in Actions. Publishing a GitHub release or prerelease attaches missing files without overwriting existing downloads. For immutable releases, attach **both artifacts from the same run** for the release commit to the draft before publishing.
+
+On retry, the workflow checks existing uploads and verifies the checksum against the published ZIP. It stops if an upload is incomplete or the files disagree. Run `python3 tests/windows-release.py` with PyYAML, Bash and `jq` to test release handling offline.
 
 ## Linux and FreeBSD installation
 
@@ -144,7 +148,9 @@ AMDGPU_PCI_BDF=0000:03:00.0 ./install-amdgpu-warm-reboot-systemd.sh --cross-os
 ## Linux and FreeBSD operation
 
 - **Linux** uses `amdgpu-pre-reboot`. Its stop hook also runs on a manual service stop or restart, which can leave the GPU at `high` or `profile_peak` for the rest of the session and increase power consumption. Check the current policy with `/usr/local/bin/amdgpu-pre-reboot.sh --check`.
-- **FreeBSD** uses `amdgpu_high_power`. Check the policy with `service amdgpu_high_power check` and use `shutdown -r now` or `shutdown -p now` to run the hook. Pass `--at-boot` during installation to also request `high` after AMDGPU attaches. This can increase idle power use.
+- **FreeBSD** uses `amdgpu_high_power`. Check the policy with `service amdgpu_high_power check` and use `shutdown -r now` or `shutdown -p now` to run the hook. Pass `--at-boot` during installation to also request `high` after AMDGPU attaches. This can increase idle power use. Reinstall without `--at-boot` to disable that request on future boots.
+
+FreeBSD skips preparation when entering single-user mode. With boot tracing enabled, the hook checks the shutdown reason in the parent process arguments. If it cannot determine the reason, it warns and skips preparation.
 
 The hook needs a working driver and an orderly shutdown. It cannot recover a GPU that hangs before the driver exposes its power controls. Reading back a policy confirms that the outgoing driver accepted it. Whether it helps the next boot depends on the card and firmware.
 

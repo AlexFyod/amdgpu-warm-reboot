@@ -2,6 +2,7 @@
 // Microsoft's and AMD's actual headers instead.
 #include <cassert>
 #include <cwchar>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -153,8 +154,15 @@ static void command(std::wstring option, const std::string& expected, char failu
     wchar_t* argv[] = {nullptr, option.data()};
     calls.clear();
     reject = failure;
+    const bool queued = option == L"--reboot" && (failure == 'C' || failure == 'X');
+    std::ostringstream warning;
+    auto* previous = queued ? std::cerr.rdbuf(warning.rdbuf()) : nullptr;
     int result = wmain(2, argv);
-    assert(result == (failure && option != L"--service" ? 1 : 0));
+    if (queued) {
+        std::cerr.rdbuf(previous);
+        assert(warning.str().find("already accepted the restart") != std::string::npos);
+    }
+    assert(result == (failure && !queued && option != L"--service" ? 1 : 0));
     assert(calls == expected);
 }
 
@@ -171,6 +179,8 @@ int main()
     command(L"--reboot", "IDPX", 'P');
     command(L"--reboot", "IDPWCX", 'R');
     command(L"--reboot", "IDPWBCX", 'B');
+    command(L"--reboot", "IDPWBCX", 'C');
+    command(L"--reboot", "IDPWBCX", 'X');
     command(L"--prepare", "IDPWCX", 'C');
     command(L"--prepare", "IDPWCX", 'X');
 

@@ -45,6 +45,11 @@ jobs:
           path: dist/${{ env.PACKAGE }}
           archive: false
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.PACKAGE }}.sha256
+          archive: false
+          if-no-files-found: error
 
   release:
     if: github.event_name == 'release'
@@ -57,11 +62,41 @@ jobs:
         with:
           name: ${{ env.PACKAGE }}
           skip-decompress: true
-      - name: Attach the tested ZIP and SHA-256 checksum to the published release
-        if: ${{ !contains(github.event.release.assets.*.name, env.PACKAGE) }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.PACKAGE }}.sha256
+          skip-decompress: true
+      - name: Attach missing release files without replacing published downloads
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
-          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "$PACKAGE" "$PACKAGE.sha256"
+          set -euo pipefail
+          sha256sum --check "$PACKAGE.sha256"
+          # Retries see the original event, which can predate an earlier upload.
+          # A failed upload can leave an empty "starter" asset with the right name.
+          assets=$(gh release view --repo "$GITHUB_REPOSITORY" --json assets -- "$RELEASE_TAG" |
+            jq -r --arg zip "$PACKAGE" '
+              .assets[] | select(.name == $zip or .name == ($zip + ".sha256")) |
+              if .state == "uploaded" and .size > 0 then .name
+              else error("Incomplete release asset \(.name). Check the failed upload before retrying.")
+              end')
+          if grep -Fxq "$PACKAGE" <<< "$assets"; then
+            # A rebuild may have used a different SDK. Hash the published ZIP.
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$PACKAGE" --dir published -- "$RELEASE_TAG"
+            (cd published && sha256sum "$PACKAGE" > "$PACKAGE.sha256")
+            if grep -Fxq "$PACKAGE.sha256" <<< "$assets"; then
+              gh release download --repo "$GITHUB_REPOSITORY" --pattern "$PACKAGE.sha256" --dir checksums -- "$RELEASE_TAG"
+              cmp "published/$PACKAGE.sha256" "checksums/$PACKAGE.sha256" ||
+                { echo "Published ZIP and checksum disagree." >&2; exit 1; }
+            else
+              gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "published/$PACKAGE.sha256"
+            fi
+          elif grep -Fxq "$PACKAGE.sha256" <<< "$assets"; then
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$PACKAGE.sha256" --dir published -- "$RELEASE_TAG"
+            cmp "$PACKAGE.sha256" "published/$PACKAGE.sha256" || { echo "Published checksum differs from this build." >&2; exit 1; }
+            gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "$PACKAGE"
+          else
+            gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "$PACKAGE" "$PACKAGE.sha256"
+          fi

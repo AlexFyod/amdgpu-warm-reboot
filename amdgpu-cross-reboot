@@ -42,6 +42,8 @@ state=$RUN/amdgpu-warm-reboot.state
 if [[ $1 != --wake-after ]]; then
     exec 9>>"$RUN/amdgpu-warm-reboot.lock"
     flock -x 9 || fail "Cannot lock the reboot settings. Check that flock is installed."
+    # An uninstaller may have removed this copy while we waited for the lock.
+    [[ $1 == --restore || -f ${BASH_SOURCE[0]} ]] || fail "The reset helper was removed."
 fi
 saved_mode=
 saved_type=
@@ -135,7 +137,14 @@ if [[ $1 == --wake-after ]]; then
     # The kernel also rejects setting an alarm over one that is already armed.
     echo "$target" > "$rtc/wakealarm" || fail "Could not program RTC alarm."
     alarm=$target
-    [[ $(cat "$rtc/wakealarm") == "$alarm" ]] || fail "RTC alarm verification failed."
+    # Minute-resolution RTCs round down. Keep the actual deadline for rollback
+    # and leave any unrelated replacement alarm alone.
+    actual=$(cat "$rtc/wakealarm") || fail "Cannot verify RTC alarm."
+    if [[ $actual == "$((target - target % 60))" ]]; then
+        alarm=$actual
+    elif [[ $actual != "$target" ]]; then
+        fail "RTC alarm verification failed."
+    fi
     echo "Powering off. RTC wake requested in $2 minutes. If S5 wake is unsupported, use the power button."
     action=poweroff
 else

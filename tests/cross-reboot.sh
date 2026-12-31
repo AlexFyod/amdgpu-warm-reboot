@@ -46,9 +46,23 @@ fi
 MOCK
 chmod +x "$tmp/mock-bin/mock"
 for name in uname systemctl rc-service reboot poweroff; do ln -s mock "$tmp/mock-bin/$name"; done
-for tool in cat ln mktemp rm sleep; do
+for tool in ln mktemp rm sleep; do
     ln -s "$(command -v "$tool")" "$tmp/mock-bin/$tool"
 done
+ln -s "$(command -v cat)" "$tmp/mock-bin/real-cat"
+cat > "$tmp/mock-bin/cat" <<'MOCK'
+#!/bin/bash
+if [[ $1 == "$MOCK_ROOT/mock-sys/class/rtc/rtc0/wakealarm" && -s $1 ]]; then
+    if [[ -e $MOCK_ROOT/minute-rtc ]]; then
+        value=$(<"$1")
+        echo "$((value - value % 60))" > "$1"
+    elif [[ -e $MOCK_ROOT/replacement-alarm ]]; then
+        echo 1800000000 > "$1"
+    fi
+fi
+exec real-cat "$@"
+MOCK
+chmod +x "$tmp/mock-bin/cat"
 ln -s "$(command -v flock)" "$tmp/mock-bin/real-flock"
 ln -s "$(command -v mv)" "$tmp/mock-bin/real-mv"
 
@@ -96,6 +110,24 @@ reset_method
 expect fail '' --arm
 expect fail '' --reboot bad
 expect fail '' --wake-after
+method_is warm acpi
+
+# A waiting service start must not re-arm after its installed copy is removed.
+exec 8>>"$run/amdgpu-warm-reboot.lock"
+flock -x 8
+cp "$tmp/helper" "$tmp/installed"
+env -i MOCK_ROOT="$tmp" MOCK_UID=0 PATH="$tmp/mock-bin" TMPDIR="$tmp" \
+    "$BASH" "$tmp/installed" --arm efi 8>&- > "$tmp/removed-log" 2>&1 &
+waiting=$!
+for i in {1..500}; do
+    [[ ! -e $tmp/blocked ]] || break
+    sleep 0.01
+done
+[[ -e $tmp/blocked ]] || die 'Installed helper did not wait for the lock'
+rm "$tmp/installed" "$tmp/blocked"
+exec 8>&-
+if wait "$waiting"; then die 'Removed helper re-armed the reset'; fi
+grep -q 'helper was removed' "$tmp/removed-log"
 method_is warm acpi
 
 # The second caller sees cold/efi in the kernel while the first snapshot is
@@ -184,7 +216,20 @@ expect fail '' --wake-after 3
 touch "$tmp/reject"
 expect fail 'systemctl poweroff' --wake-after 1440
 [[ $(<"$rtc/wakealarm") == 0 ]] || die "Failed poweroff left the alarm armed"
+: > "$rtc/wakealarm"
+touch "$tmp/minute-rtc"
+expect fail 'systemctl poweroff' --wake-after 65
+[[ $(<"$rtc/wakealarm") == 0 ]] || die "Failed poweroff left a rounded alarm armed"
 rm "$tmp/reject"
+: > "$rtc/wakealarm"
+expect ok 'systemctl poweroff' --wake-after 65
+[[ $(<"$rtc/wakealarm") == 1700003880 ]] || die "Wrong rounded RTC deadline"
+rm "$tmp/minute-rtc"
+: > "$rtc/wakealarm"
+touch "$tmp/replacement-alarm"
+expect fail '' --wake-after 65
+[[ $(<"$rtc/wakealarm") == 1800000000 ]] || die "Cleared another program's alarm"
+rm "$tmp/replacement-alarm"
 
 reset_method
 rmdir "$run/systemd/system"

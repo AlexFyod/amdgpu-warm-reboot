@@ -182,7 +182,7 @@ void run_profile(const std::wstring &id, Action action)
     // Keep the device alive until with_profile closes the context and destroys
     // GPUPerfAPI. The driver can restore its clock policy at context close.
     ComPtr<ID3D12Device> device;
-    warm_reboot::with_profile(
+    const auto cleanup = warm_reboot::with_profile(
         api, action == Action::check,
         [&] {
             check_hr(D3D12CreateDevice(adapter.handle.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)),
@@ -207,6 +207,18 @@ void run_profile(const std::wstring &id, Action action)
                 std::cout << "Windows accepted the restart request.\n";
             }
         });
+
+    // ExitWindowsEx succeeded if a reboot reached this point. A cleanup error
+    // cannot cancel the request, so callers should not retry it.
+    if (action == Action::reboot && (cleanup.closed != kGpaStatusOk || cleanup.destroyed != kGpaStatusOk))
+    {
+        std::cerr << "Warning: Windows already accepted the restart. GPUPerfAPI cleanup failed "
+                  << "(GpaCloseContext " << static_cast<int>(cleanup.closed) << ", GpaDestroy "
+                  << static_cast<int>(cleanup.destroyed) << ").\n";
+        return;
+    }
+    warm_reboot::check_gpa(cleanup.closed, "GpaCloseContext");
+    warm_reboot::check_gpa(cleanup.destroyed, "GpaDestroy");
 }
 
 void log_event(WORD type, const std::string &message)
@@ -338,7 +350,10 @@ int run(int argc, wchar_t **argv)
             enable_restart();
         }
         run_profile(config.id, reboot ? Action::reboot : Action::prepare);
-        std::cout << "Requested peak clocks for one second and closed the GPUPerfAPI context.\n";
+        if (!reboot)
+        {
+            std::cout << "Requested peak clocks for one second and closed the GPUPerfAPI context.\n";
+        }
     }
     else
     {

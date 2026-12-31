@@ -23,6 +23,7 @@ for unit in amdgpu-force-high-{boot,shutdown}.service; do
     check_file "$legacy" 'power_dpm_force_performance_level'
     remove_legacy=true
 done
+restore_reboot_settings
 
 # Clearing ExecStop before stopping prevents a final request for peak clocks.
 dropin=

@@ -11,10 +11,11 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$errors)
 if ($errors) { throw ($errors -join [Environment]::NewLine) }
 
-# Load only the functions that can run on a hosted machine without a Radeon.
+# Load the functions under test without executing the elevated installer.
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in @('Initialize-InstallFiles', 'Select-AmdAdapter', 'Read-CrossOSMode')) {
+        $statement.Name -in @('Initialize-InstallFiles', 'Select-AmdAdapter', 'Read-CrossOSMode',
+            'Install-StagedService', 'Uninstall-RebootService', 'Restore-RebootService')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -48,6 +49,104 @@ $out = Join-Path $PSScriptRoot ('Windows build ' + [IO.Path]::GetRandomFileName(
 try {
     $stage = Join-Path $out 'stage'
     $null = [IO.Directory]::CreateDirectory($stage)
+
+    # Exercise updates and removals with real file locks and mock services.
+    & {
+        $name = 'TestService'
+        $existing = [pscustomobject]@{ State = 'Running' }
+        $managedFiles = @('test.exe', 'test.dll')
+        $parameters = 'MockParameters'
+        function Stop-RebootService { $service.Running = $false }
+        function Remove-RebootEventSource { $service.Source = $false }
+        function New-RebootEventSource {
+            if ($scenario -eq 'event-restore-failed') { throw 'Event source recovery failed' }
+            $service.Source = $true
+        }
+        function Remove-RebootService {
+            if ($scenario -in @('delete-failed', 'event-restore-failed')) { throw 'Service deletion failed' }
+            $service.Deleted = $true
+        }
+        function Start-Service($Name) {
+            if ($config.AdapterId -eq 'new' -and $scenario -ne 'success') { throw 'Startup failed' }
+            if ($scenario -eq 'restart-failed') { throw 'Restart failed' }
+            $service.Running = $true
+        }
+        function Get-ItemProperty($LiteralPath) { return $config.Clone() }
+        function New-ItemProperty($LiteralPath, $Name, $Value, $PropertyType, [switch] $Force) {
+            $config[$Name] = $Value
+        }
+        function Set-ItemProperty($LiteralPath, $Name, $Value) { $config[$Name] = $Value }
+
+        $removals = @('remove-locked', 'delete-failed', 'event-restore-failed', 'remove')
+        $scenarios = @('locked', 'startup-failed', 'restart-failed', 'success') + $removals
+        foreach ($scenario in $scenarios) {
+            $root = Join-Path $out "installed-$scenario"
+            $removing = $scenario -in $removals
+            $eventSource = $root   # An existing path stands in for a registered source.
+            $update = Join-Path $out "update-$scenario"
+            $null = [IO.Directory]::CreateDirectory($root)
+            $null = [IO.Directory]::CreateDirectory($update)
+            foreach ($file in $managedFiles) {
+                [IO.File]::WriteAllText((Join-Path $root $file), 'old')
+                [IO.File]::WriteAllText((Join-Path $update $file), 'new')
+            }
+            $config = @{ AdapterId = 'old'; CrossOS = 0 }
+            $service = @{ Running = $true; Deleted = $false; Source = $true }
+            $lock = $null
+            if ($scenario -in @('locked', 'remove-locked')) {
+                $lock = [IO.File]::OpenRead((Join-Path $root 'test.dll'))
+            }
+            $failed = $false
+            try {
+                if ($removing) {
+                    Uninstall-RebootService
+                } else {
+                    Install-StagedService -Stage $update -Id 'new' -Mode $true
+                }
+            } catch {
+                $failed = $true
+                if ($scenario -in @('success', 'remove')) { throw }
+            } finally {
+                if ($lock) { $lock.Dispose() }
+            }
+            if ($service.Source -ne ($scenario -notin @('remove', 'event-restore-failed'))) {
+                throw "Incorrect event source state after $scenario."
+            }
+            if ($removing) {
+                $retained = @(Get-ChildItem -LiteralPath $out -Directory -Filter "installed-$scenario-*.previous")
+                if ($retained.Count -ne [int]($scenario -eq 'event-restore-failed')) {
+                    throw "Incorrect removal backup cleanup after $scenario."
+                }
+            }
+            if ($scenario -eq 'remove') {
+                if (!$service.Deleted -or $service.Running -or (Test-Path -LiteralPath $root)) {
+                    throw 'Service removal left installed files or a registered service.'
+                }
+                continue
+            }
+            $expected = if ($scenario -eq 'success') { 'new' } else { 'old' }
+            if ($service.Deleted -or $failed -ne ($scenario -ne 'success') -or
+                $service.Running -ne ($scenario -ne 'restart-failed') -or
+                $config.AdapterId -ne $expected -or $config.CrossOS -ne [int]($scenario -eq 'success')) {
+                throw "Incorrect service or configuration after $scenario."
+            }
+            foreach ($file in $managedFiles) {
+                if ([IO.File]::ReadAllText((Join-Path $root $file)) -ne $expected) {
+                    throw "Incorrect $file after $scenario."
+                }
+            }
+            if ((Test-Path -LiteralPath "$update.previous") -ne ($scenario -eq 'restart-failed')) {
+                throw "Incorrect backup cleanup after $scenario."
+            }
+            if ($scenario -eq 'restart-failed') {
+                foreach ($file in $managedFiles) {
+                    if ([IO.File]::ReadAllText((Join-Path "$update.previous" $file)) -ne 'old') {
+                        throw "Missing $file from the recovery backup."
+                    }
+                }
+            }
+        }
+    }
 
     # Keep these mocks local so the real source build can download its SDK.
     & {
@@ -106,6 +205,11 @@ try {
     $files = @('amdgpu-warm-reboot.exe', 'GPUPerfAPIDX12-x64.dll', 'GPUPerfAPI-LICENSE.txt')
 
     if ($PackagePath) {
+        $digest = (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $filename = [IO.Path]::GetFileName($PackagePath)
+        if ((Get-Content -LiteralPath "$PackagePath.sha256" -Raw) -cne "$digest  $filename`n") {
+            throw 'The packaged checksum does not match the ZIP.'
+        }
         $source = Join-Path $out 'extracted'
         Expand-Archive -LiteralPath $PackagePath -DestinationPath $source
         foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'uninstall-amdgpu-warm-reboot-windows.ps1',

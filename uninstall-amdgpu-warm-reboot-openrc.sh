@@ -12,6 +12,7 @@ service=amdgpu-pre-reboot
 init=/etc/init.d/$service
 link=/etc/runlevels/default/$service
 check_file "$init" 'amdgpu-pre-reboot.sh --prepare'
+restore_reboot_settings
 if [[ -f $init ]]; then
     # This hook has no daemon. Forget its started state without calling stop().
     rc-service "$service" zap

@@ -166,6 +166,14 @@ function Remove-RebootService {
     }
 }
 
+function New-RebootEventSource {
+    [Diagnostics.EventLog]::CreateEventSource($name, 'Application')
+}
+
+function Remove-RebootEventSource {
+    [Diagnostics.EventLog]::DeleteEventSource($name)
+}
+
 function Remove-InstalledFiles {
     foreach ($file in $managedFiles) {
         $path = Join-Path $root $file
@@ -175,6 +183,171 @@ function Remove-InstalledFiles {
     }
     if ((Test-Path -LiteralPath $root) -and -not (Get-ChildItem -LiteralPath $root -Force)) {
         [IO.Directory]::Delete($root)
+    }
+}
+
+function Restore-RebootService {
+    param([string] $Backup, [string[]] $ChangedFiles, [string[]] $ChangedValues, $OldConfig)
+
+    $failed = $false
+    # Attempt every restoration even if an earlier one failed.
+    foreach ($file in $changedFiles) {
+        try {
+            $saved = Join-Path $backup $file
+            $target = Join-Path $root $file
+            if (Test-Path -LiteralPath $saved -PathType Leaf) {
+                [IO.File]::Copy($saved, $target, $true)
+            } else {
+                [IO.File]::Delete($target)
+            }
+        } catch {
+            $failed = $true
+            Write-Warning "Could not restore $file. $_"
+        }
+    }
+    foreach ($key in $changedValues) {
+        try {
+            Set-ItemProperty -LiteralPath $parameters -Name $key -Value $oldConfig.$key
+        } catch {
+            $failed = $true
+            Write-Warning "Could not restore $key to $($oldConfig.$key). $_"
+        }
+    }
+    if ($existing.State -eq 'Running' -and -not $failed) {
+        try {
+            Start-Service -Name $name
+        } catch {
+            $failed = $true
+            Write-Warning "Could not restart $name. $_"
+        }
+    }
+    return (-not $failed)
+}
+
+function Uninstall-RebootService {
+    # Keep every managed file recoverable until the SCM accepts deletion.
+    $backup = "$root-" + [IO.Path]::GetRandomFileName() + '.previous'
+    $null = New-Item -Path $backup -ItemType Directory
+    $changedFiles = @()
+    $removedSource = $false
+    $keepBackup = $true
+    try {
+        Stop-RebootService
+        foreach ($file in $managedFiles) {
+            $target = Join-Path $root $file
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                [IO.File]::Move($target, (Join-Path $backup $file))
+                $changedFiles += $file
+            }
+        }
+        if (Test-Path -LiteralPath $eventSource) {
+            Remove-RebootEventSource
+            $removedSource = $true
+        }
+        Remove-RebootService
+        $keepBackup = $false
+    } catch {
+        $sourceRestored = $true
+        if ($removedSource) {
+            try {
+                New-RebootEventSource
+            } catch {
+                $sourceRestored = $false
+                Write-Warning "Could not restore the event source for $name. $_"
+            }
+        }
+        # Always attempt file recovery, even when the Event Log is unavailable.
+        $serviceRestored = Restore-RebootService -Backup $backup -ChangedFiles $changedFiles
+        $keepBackup = -not ($sourceRestored -and $serviceRestored)
+        throw
+    } finally {
+        if ($keepBackup) {
+            Write-Warning "Recovery was incomplete. Previous files are in $backup."
+        } else {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Continue
+        }
+    }
+    if ((Test-Path -LiteralPath $root) -and -not (Get-ChildItem -LiteralPath $root -Force)) {
+        [IO.Directory]::Delete($root)
+    }
+}
+
+function Install-StagedService {
+    param([string] $Stage, [string] $Id, [bool] $Mode)
+
+    # Keep backups beside staging so cleanup cannot erase a failed recovery.
+    $backup = "$Stage.previous"
+    $changedFiles = @()
+    $changedValues = @()
+    $createdService = $createdSource = $createdRoot = $false
+    $keepBackup = [bool]$existing
+    if ($existing) {
+        $oldConfig = Get-ItemProperty -LiteralPath $parameters
+        $null = New-Item -Path $backup -ItemType Directory
+    }
+
+    try {
+        if ($existing) {
+            Stop-RebootService
+        } else {
+            $null = New-Item -Path $root -ItemType Directory
+            $createdRoot = $true
+        }
+
+        # All three directories are on the same volume. A failed move of a
+        # locked file leaves the original intact and out of the rollback list.
+        foreach ($file in $managedFiles) {
+            $source = Join-Path $Stage $file
+            if (-not [IO.File]::Exists($source)) { continue }
+            $target = Join-Path $root $file
+            $replacing = $existing -and (Test-Path -LiteralPath $target -PathType Leaf)
+            if ($replacing) {
+                [IO.File]::Move($target, (Join-Path $backup $file))
+                $changedFiles += $file
+            }
+            [IO.File]::Move($source, $target)
+            if (-not $replacing) { $changedFiles += $file }
+        }
+        if (-not (Test-Path -LiteralPath $eventSource)) {
+            New-RebootEventSource
+            $createdSource = $true
+        }
+        if (-not $existing) {
+            $settings = @{
+                Name           = $name
+                DisplayName    = 'AMDGPU Warm Reboot'
+                BinaryPathName = $binary
+                StartupType    = 'Automatic'
+                Credential     = [pscredential]::new('NT AUTHORITY\LocalService', [Security.SecureString]::new())
+            }
+            (New-Service @settings).Dispose()
+            $createdService = $true
+            $null = New-Item -Path $parameters
+        }
+        $null = New-ItemProperty -LiteralPath $parameters -Name AdapterId -Value $Id -PropertyType String -Force
+        $changedValues += 'AdapterId'
+        $null = New-ItemProperty -LiteralPath $parameters -Name CrossOS -Value ([int]$Mode) -PropertyType DWord -Force
+        $changedValues += 'CrossOS'
+        Start-Service -Name $name
+        $keepBackup = $false
+    } catch {
+        if ($existing) {
+            $keepBackup = -not (Restore-RebootService -Backup $backup -ChangedFiles $changedFiles `
+                -ChangedValues $changedValues -OldConfig $oldConfig)
+        } else {
+            if ($createdService) { Remove-RebootService }
+            if ($createdRoot) { Remove-InstalledFiles }
+        }
+        if ($createdSource) {
+            Remove-RebootEventSource
+        }
+        throw
+    } finally {
+        if ($keepBackup) {
+            Write-Warning "Recovery was incomplete. Previous files are in $backup."
+        } elseif ($existing) {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Continue
+        }
     }
 }
 
@@ -192,12 +365,7 @@ if ($Uninstall) {
         Write-Host 'AMDGPU Warm Reboot is not installed.'
         return
     }
-    Stop-RebootService
-    Remove-InstalledFiles
-    if (Test-Path -LiteralPath $eventSource) {
-        [Diagnostics.EventLog]::DeleteEventSource($name)
-    }
-    Remove-RebootService
+    Uninstall-RebootService
     Write-Host 'Removed AMDGPU Warm Reboot.'
     return
 }
@@ -232,73 +400,7 @@ try {
         throw 'GPUPerfAPI could not open this adapter. No installation changes made.'
     }
 
-    # Keep the previous files and registry values for rollback if startup fails.
-    $backup = Join-Path $stage 'previous'
-    if ($existing) {
-        $oldConfig = Get-ItemProperty -LiteralPath $parameters
-        $null = New-Item -Path $backup -ItemType Directory
-        foreach ($file in $managedFiles) {
-            $path = Join-Path $root $file
-            if (Test-Path -LiteralPath $path) {
-                Copy-Item -LiteralPath $path -Destination $backup
-            }
-        }
-        Stop-RebootService
-    }
-
-    $createdService = $createdSource = $createdRoot = $false
-    try {
-        if (-not $existing) {
-            $null = New-Item -Path $root -ItemType Directory
-            $createdRoot = $true
-        }
-        foreach ($file in $managedFiles) {
-            $path = Join-Path $stage $file
-            if (Test-Path -LiteralPath $path) {
-                Copy-Item -LiteralPath $path -Destination $root -Force
-            }
-        }
-        if (-not (Test-Path -LiteralPath $eventSource)) {
-            [Diagnostics.EventLog]::CreateEventSource($name, 'Application')
-            $createdSource = $true
-        }
-        if (-not $existing) {
-            $settings = @{
-                Name           = $name
-                DisplayName    = 'AMDGPU Warm Reboot'
-                BinaryPathName = $binary
-                StartupType    = 'Automatic'
-                Credential     = [pscredential]::new('NT AUTHORITY\LocalService', [Security.SecureString]::new())
-            }
-            (New-Service @settings).Dispose()
-            $createdService = $true
-            $null = New-Item -Path $parameters
-        }
-        $null = New-ItemProperty -LiteralPath $parameters -Name AdapterId -Value $id -PropertyType String -Force
-        $null = New-ItemProperty -LiteralPath $parameters -Name CrossOS -Value ([int]$mode) -PropertyType DWord -Force
-        # ServiceMain reads the configured adapter and mode during startup.
-        Start-Service -Name $name
-    } catch {
-        if ($existing) {
-            Get-ChildItem -LiteralPath $backup -File | Copy-Item -Destination $root -Force
-            Set-ItemProperty -LiteralPath $parameters -Name AdapterId -Value $oldConfig.AdapterId
-            Set-ItemProperty -LiteralPath $parameters -Name CrossOS -Value $oldConfig.CrossOS
-            if ($existing.State -eq 'Running') {
-                Start-Service -Name $name
-            }
-        } else {
-            if ($createdService) {
-                Remove-RebootService
-            }
-            if ($createdRoot) {
-                Remove-InstalledFiles
-            }
-        }
-        if ($createdSource) {
-            [Diagnostics.EventLog]::DeleteEventSource($name)
-        }
-        throw
-    }
+    Install-StagedService -Stage $stage -Id $id -Mode $mode
     Write-Host "Installed $name for $id. Cross-OS mode = $mode."
     Write-Host "The service is running. Installed utility at $root\$exe."
 } finally {

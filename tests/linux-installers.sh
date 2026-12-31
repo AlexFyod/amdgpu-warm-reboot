@@ -6,13 +6,27 @@ tmp=$(mktemp -d "$PWD/tests/.install.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
 mkdir -p "$tmp"/{bin,sbin,etc,sys/drivers/amdgpu,sys/class/drm,sys/bus/pci/devices,linux,run}
-for tool in bash basename dirname readlink chmod install cat grep mkdir rmdir mktemp uname; do
+for tool in bash sh basename dirname readlink install cat grep ln mkdir rmdir mktemp uname; do
     ln -s "$(command -v "$tool")" "$tmp/bin/$tool"
 done
 for tool in systemctl rc-service rc-update rm; do
     ln -s /usr/bin/true "$tmp/bin/$tool"
 done
 ln -s /usr/bin/true "$tmp/sbin/openrc-run"
+
+# Inject failures after selection, before the staged helper checks the card.
+ln -s "$(command -v chmod)" "$tmp/bin/real-chmod"
+cat > "$tmp/bin/chmod" <<'STUB'
+#!/usr/bin/env bash
+if [[ $2 == */amdgpu-pre-reboot.sh ]]; then
+    [[ ! -f $MOCK_ROOT/noexec ]] || exit 0
+    if [[ -f $MOCK_ROOT/remap ]]; then
+        ln -sfn "$MOCK_ROOT/sys/0000:03:00.0" "$MOCK_ROOT/sys/class/drm/card0/device"
+    fi
+fi
+exec real-chmod "$@"
+STUB
+chmod +x "$tmp/bin/chmod"
 
 create_gpu() {
     local device="$tmp/sys/$1" card="$tmp/sys/class/drm/card$2"
@@ -33,7 +47,8 @@ cat > "$tmp/amdgpu-cross-reboot" <<'STUB'
 #!/usr/bin/env bash
 # amdgpu-cross-reboot --arm
 if [[ $* == --restore ]]; then
-    rm "$MOCK_ROOT/run/amdgpu-warm-reboot.state"
+    [[ ! -e $MOCK_ROOT/fail-restore ]] || exit 1
+    rm -f "$MOCK_ROOT/run/amdgpu-warm-reboot.state"
     exit
 fi
 [[ $* == '--arm efi' ]] || exit 1
@@ -67,9 +82,33 @@ case "${0##*/} $*" in
     'rc-update del amdgpu-pre-reboot default') rm "$MOCK_ROOT/etc/runlevels/default/amdgpu-pre-reboot" ;;
     *) echo "Unexpected command: $0 $*" >&2; exit 1 ;;
 esac
+case "${0##*/} $*" in
+    'systemctl stop amdgpu-pre-reboot.service'|'rc-service amdgpu-pre-reboot zap')
+        # A concurrent start finishes after the first restore.
+        if [[ -e $MOCK_ROOT/rearm ]]; then
+            [[ ! -e $MOCK_ROOT/run/amdgpu-warm-reboot.state ]] || exit 1
+            echo 'warm acpi efi' > "$MOCK_ROOT/run/amdgpu-warm-reboot.state"
+            rm "$MOCK_ROOT/rearm"
+        fi ;;
+esac
 echo "${0##*/} $*" >> "$MOCK_ROOT/actions"
 STUB
 chmod +x "$tmp/controller"
+
+cat > "$tmp/bin/systemd-analyze" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+dir=${2%/*}
+[[ $1 == verify && $dir == "$MOCK_ROOT/usr/local/bin/.amdgpu-warm-reboot."* ]]
+[[ -x $dir/amdgpu-pre-reboot.sh ]]
+grep -Fxq "ExecStop=$dir/amdgpu-pre-reboot.sh --prepare" "$2"
+if grep -q -- '--arm' "$2"; then
+    [[ -x $dir/amdgpu-cross-reboot ]]
+    grep -Fxq "ExecStart=-$dir/amdgpu-cross-reboot --arm efi" "$2"
+fi
+[[ ! -e $MOCK_ROOT/fail-verify ]]
+STUB
+chmod +x "$tmp/bin/systemd-analyze"
 
 redirect_uninstaller() {
     sed -e 's/EUID/0/g' -e 's|/sys/bus|$MOCK_ROOT/sys/bus|g' \
@@ -116,7 +155,37 @@ for init in systemd openrc; do
     rm -f "$tmp/armed" "$tmp/revert"
     echo auto > "$gpu"
     mock "$tmp/installer" > /dev/null
+    mock "$helper" --check > /dev/null
     [[ ! -e $tmp/armed && $(<"$gpu") == auto ]]
+    # A writable but unreadable card must not replace the working installation.
+    config=$tmp/etc/amdgpu-pre-reboot.conf
+    cp "$config" "$tmp/original-config"
+    cp "$unit" "$tmp/original-unit"
+    : > "$other"
+    if interactive 1 --cross-os; then echo 'Accepted unreadable card' >&2; exit 1; fi
+    cmp "$config" "$tmp/original-config"
+    cmp "$unit" "$tmp/original-unit"
+    [[ ! -e $tmp/usr/local/bin/amdgpu-cross-reboot && ! -e $tmp/armed ]]
+    echo auto > "$other"
+    for fault in noexec remap; do
+        touch "$tmp/$fault"
+        if interactive 1 --cross-os; then echo "Ignored $fault during GPU check" >&2; exit 1; fi
+        cmp "$config" "$tmp/original-config"
+        cmp "$unit" "$tmp/original-unit"
+        [[ ! -e $tmp/usr/local/bin/amdgpu-cross-reboot && ! -e $tmp/armed ]]
+        rm "$tmp/$fault"
+        ln -sfn "$tmp/sys/0000:12:00.0" "$tmp/sys/class/drm/card0/device"
+    done
+    if [[ $init == systemd ]]; then
+        touch "$tmp/fail-verify"
+        echo '# previous helper' >> "$helper"
+        if interactive 1 --cross-os; then echo 'Ignored failed unit verification' >&2; exit 1; fi
+        grep -Fxq '# previous helper' "$helper"
+        cmp "$config" "$tmp/original-config"
+        cmp "$unit" "$tmp/original-unit"
+        [[ ! -e $tmp/usr/local/bin/amdgpu-cross-reboot && ! -e $tmp/armed ]]
+        rm "$tmp/fail-verify"
+    fi
     mock "$helper" --prepare
     [[ $(<"$gpu") == high ]]
     echo auto > "$gpu"
@@ -169,7 +238,16 @@ for init in systemd openrc; do
     echo high > "$other"
     echo profile_peak > "$gpu"
     : > "$tmp/actions"
+    touch "$tmp/fail-restore"
+    if mock "$tmp/uninstall" 2>/dev/null; then
+        echo 'Removed hook despite a failed restoration of recorded settings' >&2
+        exit 1
+    fi
+    [[ -e $unit && -e $helper && -e $config && ! -s $tmp/actions ]]
+    rm "$tmp/fail-restore"
+    touch "$tmp/rearm"
     mock "$tmp/uninstall"
+    [[ ! -e $tmp/rearm ]]
     [[ $(<"$gpu") == auto && $(<"$other") == high ]]
     [[ ! -e $unit && ! -e $helper && ! -e $tmp/etc/amdgpu-pre-reboot.conf ]]
     [[ ! -e $tmp/usr/local/bin/amdgpu-cross-reboot && ! -e $tmp/run/amdgpu-warm-reboot.state ]]
@@ -188,6 +266,13 @@ for init in systemd openrc; do
         [[ ! -L $tmp/etc/runlevels/default/amdgpu-pre-reboot ]]
     fi
     mock "$tmp/uninstall"
+    # No snapshot was created when the reset helper was unavailable.
+    cp "$tmp/amdgpu-cross-reboot" "$tmp/usr/local/bin/amdgpu-cross-reboot"
+    touch "$tmp/fail-restore"
+    mock "$tmp/uninstall" 2>"$tmp/warnings"
+    [[ ! -e $tmp/usr/local/bin/amdgpu-cross-reboot ]]
+    grep -q 'No recorded settings' "$tmp/warnings"
+    rm "$tmp/fail-restore"
     echo "AMDGPU_PCI_BDF='0000:03:00.0'" > "$tmp/etc/amdgpu-pre-reboot.conf"
     if mock "$tmp/uninstall" 2>/dev/null; then
         echo 'Removed an unrecognized configuration' >&2

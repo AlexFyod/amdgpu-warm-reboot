@@ -44,11 +44,25 @@ restore_gpu() {
     fi
 }
 
+restore_reboot_settings() {
+    # Fail before touching the service if we cannot undo a recorded override.
+    if [[ -f $state ]]; then
+        "$repo/amdgpu-cross-reboot" --restore ||
+            fail "Could not restore recorded reboot settings. The hook is still installed."
+    elif [[ -e $cross ]]; then
+        echo "No recorded settings to restore. A new boot clears any runtime reset override." >&2
+    fi
+}
+
 remove_installation() {
-    if [[ -f $state || -e $cross ]]; then
-        # Check for a snapshot under the same lock as a concurrent --arm.
-        "$repo/amdgpu-cross-reboot" --restore
+    if [[ -e $cross || -f $state ]]; then
+        # Stop new invocations, then wait on the helper's lock for any --arm
+        # that was in flight during service teardown. Use the checkout copy.
+        rm -f -- "$cross"
+        if ! "$repo/amdgpu-cross-reboot" --restore >/dev/null && [[ -e $state ]]; then
+            fail "A reset override was reapplied during removal. Retry to restore it."
+        fi
     fi
     restore_gpu || echo "Could not restore the selected GPU's live policy. Reboot to reload driver defaults." >&2
-    rm -f -- "$helper" "$cross" "$config"
+    rm -f -- "$helper" "$config"
 }

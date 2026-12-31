@@ -16,7 +16,7 @@
 
 .PARAMETER Package
     Create a Windows x64 release ZIP containing the installer, binaries,
-    documentation, and licenses.
+    documentation, and licenses. Write a matching SHA-256 checksum beside it.
 
 .EXAMPLE
     .\windows\build.ps1 -OutputDirectory .\out
@@ -133,6 +133,9 @@ try {
         $archive = Join-Path $OutputDirectory 'amdgpu-warm-reboot-windows-x64.zip'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $archive)
+        $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        $filename = [IO.Path]::GetFileName($archive)
+        [IO.File]::WriteAllText("$archive.sha256", "$digest  $filename`n", [Text.Encoding]::ASCII)
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
