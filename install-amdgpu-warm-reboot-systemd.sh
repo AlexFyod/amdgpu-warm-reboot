@@ -352,13 +352,20 @@ EOF
 # Remove the two units installed by older revisions of this script.  They are
 # no longer wanted: the boot unit pinned the GPU high for the whole session,
 # and the shutdown unit tried to start too late in the shutdown transaction.
-systemctl disable amdgpu-force-high-boot.service >/dev/null 2>&1 || true
-systemctl disable amdgpu-force-high-shutdown.service >/dev/null 2>&1 || true
-rm -f /etc/systemd/system/amdgpu-force-high-boot.service
-rm -f /etc/systemd/system/amdgpu-force-high-shutdown.service
-
-# The old helper is not used by the new service.
-rm -f /usr/local/bin/force-amdgpu-high.sh
+legacy=/usr/local/bin/force-amdgpu-high.sh
+remove_legacy=false
+for unit in amdgpu-force-high-{boot,shutdown}.service; do
+    path=/etc/systemd/system/$unit
+    [[ -f $path && ! -L $path ]] || continue
+    grep -Fxq -e "ExecStart=$legacy" -e "ExecStop=$legacy" "$path" || continue
+    systemctl disable "$unit" >/dev/null 2>&1 || true
+    rm -f -- "$path"
+    remove_legacy=true
+done
+if [[ $remove_legacy == true && -f $legacy && ! -L $legacy ]] &&
+    grep -Fq 'power_dpm_force_performance_level' "$legacy"; then
+    rm -f -- "$legacy"
+fi
 
 systemctl daemon-reload
 

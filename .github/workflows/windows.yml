@@ -5,12 +5,14 @@ on:
     paths:
       - 'windows/**'
       - 'install-amdgpu-warm-reboot-windows.ps1'
+      - 'uninstall-amdgpu-warm-reboot-windows.ps1'
       - 'tests/windows-build.ps1'
       - '.github/workflows/windows.yml'
   pull_request:
     paths:
       - 'windows/**'
       - 'install-amdgpu-warm-reboot-windows.ps1'
+      - 'uninstall-amdgpu-warm-reboot-windows.ps1'
       - 'tests/windows-build.ps1'
       - '.github/workflows/windows.yml'
   release:

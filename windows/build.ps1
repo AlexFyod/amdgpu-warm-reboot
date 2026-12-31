@@ -124,7 +124,8 @@ try {
 
     if ($Package) {
         $repo = Split-Path -Parent $PSScriptRoot
-        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'README.md', 'LICENSE') {
+        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'uninstall-amdgpu-warm-reboot-windows.ps1',
+            'README.md', 'LICENSE') {
             Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $bundle
         }
 

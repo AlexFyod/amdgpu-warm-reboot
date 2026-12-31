@@ -8,10 +8,12 @@ RUN=/run
 usage() {
     cat <<'HELP'
 Usage: amdgpu-cross-reboot --arm efi|pci
+       amdgpu-cross-reboot --restore
        amdgpu-cross-reboot --reboot efi|pci
        amdgpu-cross-reboot --wake-after MINUTES
 
   --arm         Select a cold platform reset for this boot. Do not reboot.
+  --restore     Restore the recorded reboot settings for this boot.
   --reboot      Select the reset method and request an orderly reboot now.
   --wake-after  Set an RTC alarm 2-1440 minutes from now and power off now.
                 Automatic power-on requires firmware support for RTC wake from S5.
@@ -22,6 +24,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 case "${1:-}" in
     --help|-h) usage; exit 0 ;;
+    --restore) [[ $# == 1 ]] || { usage >&2; exit 2; } ;;
     --arm|--reboot) [[ $# == 2 && ( $2 == efi || $2 == pci ) ]] || { usage >&2; exit 2; } ;;
     --wake-after)
         [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,3}$ ]] && (( $2 >= 2 && $2 <= 1440 )) ||
@@ -31,6 +34,43 @@ case "${1:-}" in
 esac
 (( EUID == 0 )) || fail "Run as root."
 [[ $(uname -s) == Linux ]] || fail "This command requires Linux."
+
+reset=$SYS/kernel/reboot
+state=$RUN/amdgpu-warm-reboot.state
+# The snapshot is replaced by rename. Lock a separate, stable file for the
+# entire read, kernel update and commit or rollback, including --restore.
+if [[ $1 != --wake-after ]]; then
+    exec 9>>"$RUN/amdgpu-warm-reboot.lock"
+    flock -x 9 || fail "Cannot lock the reboot settings. Check that flock is installed."
+fi
+saved_mode=
+saved_type=
+armed_type=
+if [[ $1 != --wake-after && -f $state ]]; then
+    read -r saved_mode saved_type armed_type < "$state" || fail "Cannot read $state."
+    [[ $saved_mode =~ ^(cold|warm|hard|soft|gpio)$ &&
+       $saved_type =~ ^(acpi|efi|pci|kbd|bios|triple)$ &&
+       $armed_type =~ ^(efi|pci)$ ]] || fail "Invalid reboot settings in $state."
+fi
+
+if [[ $1 == --restore ]]; then
+    if [[ ! -f $state ]]; then
+        echo "No previous reboot settings were recorded. A new boot clears any runtime reset override."
+        exit 0
+    fi
+    [[ -r $reset/type && -r $reset/mode ]] || fail "Cannot read the kernel reboot settings."
+    # Respect changes made by other tools after this hook armed.
+    if [[ $(<"$reset/type") == "$armed_type" && $armed_type != "$saved_type" ]]; then
+        echo "$saved_type" > "$reset/type"
+        [[ $(<"$reset/type") == "$saved_type" ]] || fail "Cannot restore reboot type."
+    fi
+    if [[ $(<"$reset/mode") == cold && $saved_mode != cold ]]; then
+        echo "$saved_mode" > "$reset/mode"
+        [[ $(<"$reset/mode") == "$saved_mode" ]] || fail "Cannot restore reboot mode."
+    fi
+    rm -f -- "$state"
+    exit 0
+fi
 
 # Leave GPU preparation to the installed stop hook. Stopping it here would
 # force a performance policy even if a desktop inhibitor refused the restart.
@@ -48,11 +88,11 @@ if [[ $1 != --arm ]]; then
     fi
 fi
 
-reset=$SYS/kernel/reboot
 rtc=$SYS/class/rtc/rtc0
 restore_mode=
 restore_type=
 alarm=
+pending_state=
 
 # Undo only writes we made, and only while they are still ours.
 rollback() {
@@ -64,6 +104,17 @@ rollback() {
     fi
     if [[ -n $restore_mode && $(<"$reset/mode") == cold ]]; then
         echo "$restore_mode" > "$reset/mode" || echo "Could not restore reboot mode." >&2
+    fi
+    if [[ -n $pending_state ]]; then
+        # A successful rename consumed the temporary file. Undo that rename
+        # if the reboot was rejected, preserving any earlier --arm request.
+        if [[ -e $pending_state ]]; then
+            rm -f -- "$pending_state" "$pending_state.previous"
+        elif [[ -e $pending_state.previous ]]; then
+            mv -fT -- "$pending_state.previous" "$state"
+        else
+            rm -f -- "$state"
+        fi
     fi
 }
 trap rollback EXIT
@@ -106,6 +157,19 @@ else
     [[ $old_mode =~ ^(cold|warm|hard|soft|gpio)$ && $old_type =~ ^(acpi|efi|pci|kbd|bios|triple)$ ]] ||
         fail "Unrecognized reboot settings, refusing to change them."
 
+    # Repeated service starts must preserve the baseline for this boot.
+    if [[ $old_mode != cold || -z $saved_mode ]]; then
+        saved_mode=$old_mode
+    fi
+    if [[ $old_type != "$armed_type" ]]; then
+        saved_type=$old_type
+    fi
+    pending_state=$(mktemp "$state.XXXXXXXX")
+    printf '%s %s %s\n' "$saved_mode" "$saved_type" "$method" > "$pending_state"
+    if [[ -f $state ]]; then
+        ln -- "$state" "$pending_state.previous"
+    fi
+
     # Cold alone often leaves x86 on its default ACPI reset path.
     if [[ $old_mode != cold ]]; then
         restore_mode=$old_mode
@@ -117,16 +181,24 @@ else
     fi
     [[ $(<"$reset/mode") == cold && $(<"$reset/type") == "$method" ]] ||
         fail "The kernel did not accept the requested reset settings."
+    # Finish all required filesystem writes before requesting a reboot.
+    mv -fT -- "$pending_state" "$state"
     echo "Platform reboot method: $old_type/$old_mode -> $method/cold"
     action=reboot
 fi
 
 if [[ $1 != --arm ]]; then
+    # Shutdown can signal this shell while the request is returning. Let the
+    # command's exit status decide whether to roll back in that window.
+    trap ':' HUP INT TERM
     if [[ $init == systemd ]]; then
         # A soft reboot or kexec would skip the requested platform reset.
-        SYSTEMCTL_SKIP_AUTO_KEXEC=1 SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1 systemctl "$action"
+        SYSTEMCTL_SKIP_AUTO_KEXEC=1 SYSTEMCTL_SKIP_AUTO_SOFT_REBOOT=1 systemctl "$action" 9>&-
     else
-        "$action"
+        "$action" 9>&-
     fi
 fi
 trap - EXIT HUP INT TERM
+if [[ -n $pending_state && -e $pending_state.previous ]]; then
+    rm -f -- "$pending_state.previous" || echo "Could not remove the previous reboot snapshot." >&2
+fi

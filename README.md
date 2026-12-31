@@ -2,6 +2,23 @@
 
 A shutdown workaround for AMD Radeon cards that fail to initialize after a warm reboot. Developed for an unstable RX 7900 XTX. Linux and FreeBSD request `high` by default. The [Windows utility](#windows) uses AMD GPUPerfAPI to request peak clocks briefly.
 
+## Uninstall
+
+Run the matching command on each system where you installed the workaround. Use the full checkout on Linux and FreeBSD, or the extracted release folder on Windows.
+
+| System | Command |
+| --- | --- |
+| Linux with systemd | `sudo ./uninstall-amdgpu-warm-reboot-systemd.sh` |
+| Linux with OpenRC | `sudo ./uninstall-amdgpu-warm-reboot-openrc.sh` |
+| FreeBSD, as root | `./uninstall-amdgpu-warm-reboot-freebsd.sh` |
+| Windows, in administrator PowerShell | `.\uninstall-amdgpu-warm-reboot-windows.ps1` |
+
+The scripts remove the installed hooks and configuration without restarting the computer. Linux and FreeBSD try to return the configured card to `auto` if it currently reports `high` or `profile_peak`. This also resets those two modes if you chose them manually. If the driver is unavailable, the next boot reloads its defaults.
+
+Both Linux scripts bypass the GPU stop hook. The cross-OS helper records the original reboot type and mode in `/run/amdgpu-warm-reboot.state` for the current boot. Removal restores each setting if it still matches the helper's request. On older installations without this record, an active reset override lasts until the next boot.
+
+FreeBSD also unloads the EFI reset module if active and removes its file. Windows removes the service, its Event Log source, and the installed binaries. Older Windows packages support `.\install-amdgpu-warm-reboot-windows.ps1 -Uninstall`.
+
 ## Rebooting into a different OS
 
 Install **on the system you reboot from**. To leave Windows, see [Windows](#windows). To switch from Arch through rEFInd, run this in a terminal from the checkout.
@@ -25,6 +42,8 @@ Reboot normally on Linux or use `shutdown -r now` on FreeBSD. Choose the destina
 On Linux and FreeBSD, cross-OS mode requests [`profile_peak`](https://docs.kernel.org/gpu/amdgpu/thermal.html#power-dpm-force-performance-level) on the selected GPU during shutdown. This profiling mode restricts low-power transitions while the driver still controls the card. The hook checks the policy again after one second and falls back to `high` if the request fails or the policy changes.
 
 ### Cold reset support on Linux and FreeBSD
+
+On Linux, the helper uses `flock` from util-linux to serialize changes to the reset settings. It saves the settings before requesting a reboot and restores them if the request fails.
 
 The reset request applies to **all normal reboots from that installation**, including back into itself. Firmware determines the actual reset. A cold reset request cannot guarantee time without power. If the reset mechanism is unavailable, the GPU hook still runs.
 
@@ -86,11 +105,7 @@ $tool = "$env:ProgramFiles\AmdGpuWarmReboot\amdgpu-warm-reboot.exe"
 
 `--prepare` briefly requests peak clocks and returns without restarting. **Save your work before using `--reboot`.** It requests an immediate, orderly Windows restart while the context is open. If preparation fails, it skips the restart. Applications can still cancel a restart. The service makes another request during shutdown.
 
-To uninstall, run
-
-```powershell
-.\install-amdgpu-warm-reboot-windows.ps1 -Uninstall
-```
+For removal, see [Uninstall](#uninstall).
 
 ### Build Windows from source
 

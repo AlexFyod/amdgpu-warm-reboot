@@ -11,7 +11,10 @@ sed -E 's#/(usr/)?s?bin/#$BOX/tools/#g; s#/etc/rc.subr#$BOX/rc.subr#g;
         s#/usr/local/etc/rc.d#$BOX/rc#g; s#/usr/local/libexec#$BOX/libexec#g;
         s#/usr/src/sys/sys#$BOX/src/headers#g; s#/usr/src/sys#$BOX/src#g; s#/usr/src#$BOX/src#g' \
     install-amdgpu-warm-reboot-freebsd.sh > "$tmp/installer"
-if grep -En '/(usr|s?bin|etc|boot|var|tmp|sys|run)/' "$tmp/installer"; then
+sed -E 's#/(usr/)?s?bin/#$BOX/tools/#g;
+        s#/usr/local/etc/rc.d#$BOX/rc#g; s#/usr/local/libexec#$BOX/libexec#g' \
+    uninstall-amdgpu-warm-reboot-freebsd.sh > "$tmp/uninstaller"
+if grep -En '/(usr|s?bin|etc|boot|var|tmp|sys|run)/' "$tmp/installer" "$tmp/uninstaller"; then
     echo "Unredirected host path" >&2
     exit 1
 fi
@@ -24,6 +27,8 @@ run_rc_command() { case "$1" in
     start) "$start_cmd" ;;
     stop|faststop) "$stop_cmd" ;;
     prepare) "$prepare_cmd" ;;
+    check) checkyesno "$rcvar" || return 0; "$check_cmd" ;;
+    onecheck) "$check_cmd" ;;
     *) exit 2 ;;
 esac; }
 RC
@@ -73,6 +78,11 @@ case "${0##*/}" in
         [ "$1" = -n ] && [ "$2" = "$BOX/libexec/amdgpu-warm-reboot/amdgpu_efi_reset.ko" ] || exit 2
         cat "$2" >> "$BOX/loads"
         [ ! -f "$BOX/load-failure" ] ;;
+    kldstat)
+        [ "$*" = '-q -n amdgpu_efi_reset.ko' ] && [ -f "$BOX/loaded" ] ;;
+    kldunload)
+        [ "$*" = 'amdgpu_efi_reset.ko' ] && [ ! -f "$BOX/unload-failure" ] || exit 1
+        rm "$BOX/loaded" ;;
     install)
         case "$*" in
             "-d -m 0755 $BOX/"*) mkdir -p "$4" ;;
@@ -80,18 +90,27 @@ case "${0##*/}" in
             *) exit 2 ;;
         esac ;;
     sysrc)
-        [ "$1 $2" = '-s amdgpu_high_power' ]
-        shift 2
+        if [ "$1" = -s ]; then
+            [ "$2" = amdgpu_high_power ] && [ -f "$BOX/rc/amdgpu_high_power" ] || exit 1
+            shift 2
+        fi
+        if [ "$1 $2" = '-i -x' ]; then
+            shift 2
+            for key do
+                sed -i "/^$key=/d" "$BOX/config"
+            done
+            exit 0
+        fi
         printf '%s\n' "$@" >> "$BOX/config" ;;
     logger) : ;;
     *) exit 2 ;;
 esac
 STUB
 chmod +x "$tmp/tools/mock"
-for tool in uname id pciconf sysctl sleep install sysrc logger make kldload; do
+for tool in uname id pciconf sysctl sleep install sysrc logger make kldload kldstat kldunload; do
     ln -s mock "$tmp/tools/$tool"
 done
-for tool in sh awk cat mktemp rm rmdir mkdir cp dirname; do
+for tool in sh awk cat mktemp rm rmdir mkdir cp dirname grep sed; do
     ln -s "$(command -v "$tool")" "$tmp/tools/$tool"
 done
 mock() { env -i BOX="$tmp" PATH="$tmp/tools" TMPDIR="$tmp" SHELL="$BASH" "$@"; }
@@ -162,4 +181,22 @@ if configure --cross-os --no-cross-os 2>/dev/null; then
     echo "Expected conflicting flags to be rejected" >&2
     exit 1
 fi
+echo unrelated_enable=YES >> "$tmp/config"
+# rc.subr skips ordinary check after the admin disables a running installation.
+echo amdgpu_high_power_enable=NO >> "$tmp/config"
+[[ $(<"$tmp/level") == high ]]
+[[ -z $(mock sh "$tmp/rc/amdgpu_high_power" check) ]]
+module=$tmp/libexec/amdgpu-warm-reboot/amdgpu_efi_reset.ko
+touch "$tmp/loaded" "$tmp/unload-failure" "${module%/*}/unrelated"
+if mock sh "$tmp/uninstaller" 2>/dev/null; then
+    echo "Expected module unload failure" >&2
+    exit 1
+fi
+[[ -f $module && -f $tmp/rc/amdgpu_high_power && $(<"$tmp/level") == auto ]]
+rm "$tmp/unload-failure"
+echo manual > "$tmp/level"
+mock sh "$tmp/uninstaller"
+mock sh "$tmp/uninstaller"
+[[ ! -e $module && ! -e $tmp/loaded && ! -e $tmp/rc/amdgpu_high_power ]]
+[[ -f ${module%/*}/unrelated && $(<"$tmp/config") == unrelated_enable=YES && $(<"$tmp/level") == manual ]]
 echo "FreeBSD installer tests passed"

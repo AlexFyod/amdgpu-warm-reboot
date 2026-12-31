@@ -108,7 +108,8 @@ try {
     if ($PackagePath) {
         $source = Join-Path $out 'extracted'
         Expand-Archive -LiteralPath $PackagePath -DestinationPath $source
-        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'LICENSE', 'README.md') {
+        foreach ($file in 'install-amdgpu-warm-reboot-windows.ps1', 'uninstall-amdgpu-warm-reboot-windows.ps1',
+            'LICENSE', 'README.md') {
             $original = Get-FileHash -LiteralPath (Join-Path $root $file)
             $packaged = Get-FileHash -LiteralPath (Join-Path $source $file)
             if ($original.Hash -ne $packaged.Hash) {
@@ -119,6 +120,17 @@ try {
             throw 'The packaged installer would build from source.'
         }
     }
+
+    # Test the removal entry point against a stub in an isolated directory.
+    # The real installer enforces elevation and would modify the host service.
+    $wrapper = 'uninstall-amdgpu-warm-reboot-windows.ps1'
+    Copy-Item -LiteralPath (Join-Path $source $wrapper) -Destination $out
+    Set-Content -LiteralPath (Join-Path $out 'install-amdgpu-warm-reboot-windows.ps1') -Value @'
+param([switch] $Uninstall)
+if ($Uninstall -and !$args.Count) { 'Removal requested' }
+'@
+    $result = & (Join-Path $out $wrapper)
+    if ($result -ne 'Removal requested') { throw 'Uninstaller did not request removal.' }
 
     Initialize-InstallFiles -SourceRoot $source -Destination $stage -Files $files -SdkArchive $SdkArchive
     if (-not (Test-Path -LiteralPath (Join-Path $stage 'GPUPerfAPIDX12-x64.dll') -PathType Leaf)) {
